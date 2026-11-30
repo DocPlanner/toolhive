@@ -6,6 +6,7 @@ package aggregator
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -509,33 +510,51 @@ func TestDefaultAggregator_AggregateCapabilities(t *testing.T) {
 		assert.False(t, result.Metadata.Partial, "every backend answered")
 	})
 
-	t.Run("a failed backend marks the view partial", func(t *testing.T) {
-		t.Parallel()
-		ctrl := gomock.NewController(t)
-		defer ctrl.Finish()
+	failedBackendCases := []struct {
+		name        string
+		backend2Err error
+		wantPartial bool
+	}{
+		{
+			name:        "a failed backend marks the view partial",
+			backend2Err: errors.New("connection timeout"),
+			wantPartial: true,
+		},
+		{
+			name:        "a backend that rejects the caller's credentials does not mark the view partial",
+			backend2Err: fmt.Errorf("%w: failed to list capabilities for backend backend2: HTTP 401", vmcp.ErrAuthenticationFailed),
+			wantPartial: false,
+		},
+	}
+	for _, tc := range failedBackendCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
 
-		mockClient := mocks.NewMockBackendClient(ctrl)
-		backends := []vmcp.Backend{
-			newTestBackend(testBackendID1),
-			newTestBackend("backend2", withBackendURL("http://localhost:8081")),
-		}
-		caps1 := newTestCapabilityList(withTools(newTestTool("tool1", testBackendID1)))
-		mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).
-			DoAndReturn(func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
-				if target.WorkloadID == testBackendID1 {
-					return caps1, nil
-				}
-				return nil, errors.New("connection timeout")
-			}).Times(2)
+			mockClient := mocks.NewMockBackendClient(ctrl)
+			backends := []vmcp.Backend{
+				newTestBackend(testBackendID1),
+				newTestBackend("backend2", withBackendURL("http://localhost:8081")),
+			}
+			caps1 := newTestCapabilityList(withTools(newTestTool("tool1", testBackendID1)))
+			mockClient.EXPECT().ListCapabilities(gomock.Any(), gomock.Any()).
+				DoAndReturn(func(_ context.Context, target *vmcp.BackendTarget) (*vmcp.CapabilityList, error) {
+					if target.WorkloadID == testBackendID1 {
+						return caps1, nil
+					}
+					return nil, tc.backend2Err
+				}).Times(2)
 
-		agg := NewDefaultAggregator(mockClient, nil, nil, nil)
-		result, err := agg.AggregateCapabilities(context.Background(), backends)
+			agg := NewDefaultAggregator(mockClient, nil, nil, nil)
+			result, err := agg.AggregateCapabilities(context.Background(), backends)
 
-		require.NoError(t, err)
-		assert.Len(t, result.Tools, 1)
-		assert.Equal(t, 2, result.Metadata.BackendCount)
-		assert.True(t, result.Metadata.Partial, "backend2 did not answer, so the view lacks its capabilities")
-	})
+			require.NoError(t, err)
+			assert.Len(t, result.Tools, 1)
+			assert.Equal(t, 2, result.Metadata.BackendCount)
+			assert.Equal(t, tc.wantPartial, result.Metadata.Partial)
+		})
+	}
 }
 
 func TestDefaultAggregator_ExcludeAllTools(t *testing.T) {

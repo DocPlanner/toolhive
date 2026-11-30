@@ -5,6 +5,7 @@ package aggregator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -162,7 +163,15 @@ func (a *defaultAggregator) QueryCapabilities(ctx context.Context, backend vmcp.
 func (a *defaultAggregator) QueryAllCapabilities(
 	ctx context.Context,
 	backends []vmcp.Backend,
-) (_ map[string]*BackendCapabilities, retErr error) {
+) (map[string]*BackendCapabilities, error) {
+	capabilities, _, err := a.queryAllCapabilities(ctx, backends)
+	return capabilities, err
+}
+
+func (a *defaultAggregator) queryAllCapabilities(
+	ctx context.Context,
+	backends []vmcp.Backend,
+) (_ map[string]*BackendCapabilities, authDenied int, retErr error) {
 	ctx, span := a.tracer.Start(ctx, "aggregator.QueryAllCapabilities",
 		trace.WithAttributes(
 			attribute.Int("backends.count", len(backends)),
@@ -194,6 +203,11 @@ func (a *defaultAggregator) QueryAllCapabilities(
 			if err != nil {
 				// Log the error but continue with other backends
 				slog.Warn("failed to query backend", "backend", backend.ID, "error", err)
+				if errors.Is(err, vmcp.ErrAuthenticationFailed) {
+					mu.Lock()
+					authDenied++
+					mu.Unlock()
+				}
 				return nil // Don't fail the entire operation
 			}
 
@@ -208,11 +222,11 @@ func (a *defaultAggregator) QueryAllCapabilities(
 
 	// Wait for all queries to complete
 	if err := g.Wait(); err != nil {
-		return nil, fmt.Errorf("capability queries failed: %w", err)
+		return nil, 0, fmt.Errorf("capability queries failed: %w", err)
 	}
 
 	if len(capabilities) == 0 {
-		return nil, fmt.Errorf("no backends returned capabilities")
+		return nil, 0, fmt.Errorf("no backends returned capabilities")
 	}
 
 	span.SetAttributes(
@@ -222,7 +236,7 @@ func (a *defaultAggregator) QueryAllCapabilities(
 	a.warnUnmatchedToolConfigs(backends)
 
 	slog.Info("successfully queried backends", "successful", len(capabilities), "total", len(backends))
-	return capabilities, nil
+	return capabilities, authDenied, nil
 }
 
 // warnUnmatchedToolConfigs logs a Tools entry naming a workload that no backend
@@ -527,7 +541,7 @@ func (a *defaultAggregator) AggregateCapabilities(
 	slog.Debug("created backend registry", "count", registry.Count())
 
 	// Step 2: Query all backends
-	capabilities, err := a.QueryAllCapabilities(ctx, backends)
+	capabilities, authDenied, err := a.queryAllCapabilities(ctx, backends)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query backends: %w", err)
 	}
@@ -546,7 +560,7 @@ func (a *defaultAggregator) AggregateCapabilities(
 
 	// Update metadata with backend count
 	aggregated.Metadata.BackendCount = len(backends)
-	aggregated.Metadata.Partial = len(capabilities) < len(backends)
+	aggregated.Metadata.Partial = len(capabilities)+authDenied < len(backends)
 
 	span.SetAttributes(
 		attribute.Int("aggregated.backends", aggregated.Metadata.BackendCount),
