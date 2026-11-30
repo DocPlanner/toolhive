@@ -199,9 +199,11 @@ type AggregationMetadata struct {
 	// BackendCount is the number of backends aggregated.
 	BackendCount int
 
-	// Partial is true when at least one backend failed to answer the capability query for a
-	// reason other than rejecting the caller's credentials, so the view lacks capabilities a
-	// later query may return. Callers must not cache or treat it as complete.
+	// Partial is true when at least one backend failed to answer the capability query with an
+	// error other than vmcp.ErrAuthenticationFailed, so the view lacks capabilities a later query
+	// may return. ErrAuthenticationFailed covers a backend rejecting the caller and a failure in
+	// vMCP's own credential step (token exchange, STS, missing upstream token). Callers must not
+	// cache or treat a partial view as complete.
 	Partial bool
 
 	// ToolCount is the total number of tools.
