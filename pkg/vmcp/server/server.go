@@ -888,7 +888,6 @@ func (s *Server) Handler(_ context.Context) (http.Handler, error) {
 	// and lazy injection skip them, and refuse any probe request beyond the
 	// handshake and capability lists. Runs after authentication.
 	mcpHandler = peerProbeMiddleware(mcpHandler)
-	mcpHandler = s.listenStreamGuardMiddleware(mcpHandler)
 
 	// Apply authentication middleware if configured
 	if s.config.AuthMiddleware != nil {
@@ -1709,29 +1708,6 @@ var notAcceptableBody = []byte(
 	`{"jsonrpc":"2.0","id":"server-error","error":` +
 		`{"code":-32600,"message":"Not Acceptable: Client must accept text/event-stream"}}`,
 )
-
-// listenStreamGuardMiddleware refuses (403) a GET listen stream for a session bound
-// to another identity. The SDK opens the stream for any caller that holds the
-// session ID, on any pod, and routes the session's server-to-client requests
-// (elicitation, sampling) to it. A GET for a missing or ended session is left to
-// the SDK, which answers 404 so the client initializes again.
-func (s *Server) listenStreamGuardMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sessionID := r.Header.Get("Mcp-Session-Id")
-		if r.Method == http.MethodGet && sessionID != "" {
-			if sess, ok := s.vmcpSessionMgr.GetMultiSession(r.Context(), sessionID); ok {
-				binding, _ := sess.GetMetadataValue(vmcpsession.MetadataKeyIdentityBinding)
-				caller, _ := auth.IdentityFromContext(r.Context())
-				if err := vmcpsession.ValidateCaller(binding, caller); err != nil {
-					slog.Warn("refused a listen stream for a session bound to another caller", "session_id", sessionID)
-					http.Error(w, "Forbidden", http.StatusForbidden)
-					return
-				}
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
 
 // headerValidatingMiddleware rejects GET requests that do not include
 // Accept: text/event-stream, as required by the MCP Streamable HTTP transport spec.

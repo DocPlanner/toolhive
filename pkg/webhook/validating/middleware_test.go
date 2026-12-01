@@ -274,19 +274,15 @@ func TestValidatingMiddleware(t *testing.T) {
 	t.Run("Skip Client JSON-RPC Responses", func(t *testing.T) {
 		reqBody := []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`)
 		req := httptest.NewRequest(http.MethodPost, "/", bytes.NewReader(reqBody))
-		ctx := context.WithValue(req.Context(), mcp.MCPRequestContextKey, &mcp.ParsedMCPRequest{
-			ID:        1,
-			IsRequest: false,
-		})
-		req = req.WithContext(ctx)
 
 		var nextCalled bool
 		nextHandler := http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
 			nextCalled = true
 		})
 
+		// The parser admits the reply without publishing a parsed request.
 		rr := httptest.NewRecorder()
-		mw(nextHandler).ServeHTTP(rr, req)
+		mcp.ParsingMiddleware(mw(nextHandler)).ServeHTTP(rr, req)
 
 		assert.True(t, nextCalled, "Client JSON-RPC responses should bypass validating webhooks")
 		assert.Equal(t, http.StatusOK, rr.Code)

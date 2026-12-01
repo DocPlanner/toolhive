@@ -93,14 +93,12 @@ func TestParsingMiddleware(t *testing.T) {
 			expectedResID:  "ping",
 		},
 		{
-			name:          "JSON-RPC response envelope",
-			method:        "POST",
-			path:          "/messages",
-			contentType:   "application/json",
-			body:          `{"jsonrpc":"2.0","id":1,"result":{}}`,
-			expectParsed:  true,
-			expectedIsReq: false,
-			expectedID:    int64(1),
+			name:         "JSON-RPC response envelope",
+			method:       "POST",
+			path:         "/messages",
+			contentType:  "application/json",
+			body:         `{"jsonrpc":"2.0","id":1,"result":{}}`,
+			expectParsed: false, // a reply is marked (IsAdmittedClientResponse), not published
 		},
 		{
 			name:           "server/discover request",
@@ -2272,4 +2270,26 @@ func TestRepublishParsedMCPRequestHolder(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, republished)
 	})
+}
+
+// TestParsingMiddlewareMarksClientResponses checks the fork's reply marker: an
+// admitted client reply is marked and not published, a request is not marked.
+func TestParsingMiddlewareMarksClientResponses(t *testing.T) {
+	t.Parallel()
+	for body, wantMarked := range map[string]bool{
+		`{"jsonrpc":"2.0","id":1,"result":{}}`:                                true,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"client"}}`: true,
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`:                            false,
+	} {
+		var marked, published bool
+		handler := ParsingMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			marked = IsAdmittedClientResponse(r.Context())
+			published = GetParsedMCPRequest(r.Context()) != nil
+			w.WriteHeader(http.StatusOK)
+		}))
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+		assert.Equal(t, wantMarked, marked, body)
+		assert.Equal(t, !wantMarked, published, body)
+	}
 }

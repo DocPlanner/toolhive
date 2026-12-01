@@ -71,10 +71,7 @@ func TestAdmissionParserEnvelopes(t *testing.T) {
 				calls++
 				parsed := GetParsedMCPRequest(r.Context())
 				if tc.method == "" {
-					// Fork: an admitted client reply is published as a non-request.
-					if parsed != nil {
-						assert.True(t, parsed.IsClientResponse())
-					}
+					assert.Nil(t, parsed)
 				} else {
 					require.NotNil(t, parsed)
 					assert.Equal(t, tc.method, parsed.Method)

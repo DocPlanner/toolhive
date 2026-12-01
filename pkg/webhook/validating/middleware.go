@@ -94,9 +94,8 @@ func createValidatingHandler(executors []clientExecutor, serverName, transport s
 			// The configured chain MUST place MCP parsing before this middleware.
 			// A nil POST context may be an admitted response or a missing-parser
 			// misconfiguration. These controls do not apply to non-POST traffic.
-			// Fork: an admitted client reply is published with IsClientResponse.
 			parsedMCP := mcp.GetParsedMCPRequest(r.Context())
-			if parsedMCP == nil || parsedMCP.IsClientResponse() {
+			if parsedMCP == nil {
 				next.ServeHTTP(w, r)
 				return
 			}

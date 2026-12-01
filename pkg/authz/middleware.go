@@ -249,6 +249,13 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 
 		// Get parsed MCP request from context (set by parsing middleware)
 		parsedRequest := mcp.GetParsedMCPRequest(r.Context())
+		// Fork: Streamable HTTP lets clients POST JSON-RPC replies to
+		// server-initiated requests. ParsingMiddleware admitted the body as a
+		// reply; it is not an authorization subject and must reach the transport.
+		if parsedRequest == nil && mcp.IsAdmittedClientResponse(r.Context()) {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if parsedRequest == nil {
 			// Responses are not authorized here; missing parsing middleware also
 			// fails closed, regardless of Content-Type.
@@ -256,13 +263,6 @@ func Middleware(a authorizers.Authorizer, next http.Handler, passThroughTools ma
 				marker.Denied = true
 			}
 			rejectInvalidMCPRequest(w)
-			return
-		}
-
-		// Streamable HTTP allows clients to POST JSON-RPC responses back to the server.
-		// These are not authorization subjects and must reach the transport handler.
-		if parsedRequest.IsClientResponse() {
-			next.ServeHTTP(w, r)
 			return
 		}
 

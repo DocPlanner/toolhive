@@ -137,12 +137,17 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Fork: client replies are published too (IsRequest false), so authz and
-		// the validating webhook can pass them to the transport.
+		// Responses remain transport-owned and do not populate request context.
+		// Fork: an admitted client reply is marked separately (see
+		// IsAdmittedClientResponse) so authz can pass it to the transport.
 		parsedRequest, err := parsedMCPMessage(msg)
 		if err != nil {
 			WriteClassificationError(w, nil, err)
 			return
+		}
+		if parsedRequest.IsClientResponse() {
+			r = r.WithContext(context.WithValue(r.Context(), clientResponseContextKey{}, true))
+			parsedRequest = nil
 		}
 		if parsedRequest != nil {
 			parsedRequest.MCPMethodHeader = r.Header.Get("Mcp-Method")
@@ -375,6 +380,19 @@ func parsedMCPMessage(msg jsonrpc2.Message) (*ParsedMCPRequest, error) {
 		// parsed request is always a single, non-batch message.
 		IsBatch: false,
 	}, nil
+}
+
+// clientResponseContextKey marks a request whose body ParsingMiddleware admitted
+// as a client JSON-RPC reply. DocPlanner fork.
+type clientResponseContextKey struct{}
+
+// IsAdmittedClientResponse reports whether ParsingMiddleware admitted the body of
+// the request in ctx as a client reply to a server-initiated request
+// (elicitation, sampling, roots). GetParsedMCPRequest stays nil for such a
+// request, as upstream expects. DocPlanner fork.
+func IsAdmittedClientResponse(ctx context.Context) bool {
+	marked, _ := ctx.Value(clientResponseContextKey{}).(bool)
+	return marked
 }
 
 // IsClientResponse reports whether p is a client reply to a server-initiated
