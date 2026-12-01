@@ -1851,66 +1851,23 @@ func (s *RedisStorage) DeleteUpstreamTokens(ctx context.Context, sessionID strin
 	return nil
 }
 
-// deleteUpstreamTokensForProviderScript atomically removes one provider's row
-// and its members in the session index and user reverse-index sets, so a
-// concurrent write to the same row cannot leave a live row missing from them.
-//
-// KEYS[1] = per-provider token key
-// KEYS[2] = session index set key
-// ARGV[1] = user upstream set key prefix (e.g. "thv:auth:{ns:name}:user:upstream:")
-//
-// The user-set key is built as `ARGV[1] .. userID` from the stored row, with
-// the same cluster slot invariant as storeUpstreamTokensScript (see the
-// comment there): ARGV[1] must come from s.keyPrefix so it carries the
-// `{ns:name}` hash tag.
-//
-// Placeholder, undecodable, or user-less rows are still deleted and removed
-// from KEYS[2]; only the user-set removal is skipped.
-//
-// KEYS[2] and the user set are type-checked before anything is changed. If
-// either holds a non-set value the script returns a WRONGTYPE error with the
-// row and both sets untouched. Checking first matters because Redis does not
-// roll back a script that fails partway: a failed SREM after the DEL would
-// lose the row, the only record of which user set to clean up.
-//
-// The return value is unused but must be non-nil, since go-redis maps a nil
-// reply to redis.Nil.
-var deleteUpstreamTokensForProviderScript = redis.NewScript(`
-local userID = ""
-local existing = redis.call('GET', KEYS[1])
-if existing and existing ~= "null" then
-    local ok, decoded = pcall(cjson.decode, existing)
-    if ok and type(decoded) == "table" and type(decoded.user_id) == "string" and decoded.user_id ~= "" then
-        userID = decoded.user_id
-    end
-end
-local function isSetOrNone(k)
-    -- TYPE returns a status reply, which Lua sees as a table with an ok field.
-    local t = redis.call('TYPE', k).ok
-    return t == 'set' or t == 'none'
-end
-if not isSetOrNone(KEYS[2]) then
-    return redis.error_reply('WRONGTYPE upstream session index key is not a set')
-end
-if userID ~= "" and not isSetOrNone(ARGV[1] .. userID) then
-    return redis.error_reply('WRONGTYPE upstream user set key is not a set')
-end
-redis.call('DEL', KEYS[1])
-redis.call('SREM', KEYS[2], KEYS[1])
-if userID ~= "" then
-    redis.call('SREM', ARGV[1] .. userID, KEYS[1])
-end
-return 1
-`)
-
 // DeleteUpstreamTokensForProvider removes tokens for a single (sessionID, providerName),
 // leaving sibling providers' rows intact. Absent row returns nil.
 //
-// The row and its index members are removed by one Lua script, and any Redis
-// error is returned. A session index key or user set holding a non-set value
-// fails the call with WRONGTYPE before anything is changed: the row, the
-// session index and the user set are all left untouched. The session index
-// key itself is not deleted; Redis drops a set when its last member is removed.
+// DocPlanner fork: upstream does this with deleteUpstreamTokensForProviderScript
+// (#7303), a Lua script that builds the user-set key as ARGV[1]..userID at run
+// time. Dragonfly rejects a script that touches a key it did not declare, so the
+// fork runs the same steps with WATCH/MULTI, like writeUpstreamTokens.
+//
+// The row, the session index and the user set named by the row's user_id are
+// watched, so a concurrent write to any of them makes EXEC fail and the attempt
+// is retried against the new state. Both sets are type-checked before anything
+// is changed: a session index key or user set holding a non-set value fails the
+// call with WRONGTYPE and the row, the session index and the user set are all
+// left untouched. Placeholder, undecodable, or user-less rows are still deleted
+// and removed from the session index; only the user-set removal is skipped. The
+// session index key itself is not deleted; Redis drops a set when its last
+// member is removed.
 func (s *RedisStorage) DeleteUpstreamTokensForProvider(ctx context.Context, sessionID, providerName string) error {
 	if sessionID == "" {
 		return fosite.ErrInvalidRequest.WithHint("session ID cannot be empty")
@@ -1923,10 +1880,64 @@ func (s *RedisStorage) DeleteUpstreamTokensForProvider(ctx context.Context, sess
 	idxKey := redisSetKey(s.keyPrefix, KeyTypeUpstreamIdx, sessionID)
 	userSetKeyPrefix := s.keyPrefix + KeyTypeUserUpstream + ":"
 
-	if err := deleteUpstreamTokensForProviderScript.Run(ctx, s.client,
-		[]string{key, idxKey}, userSetKeyPrefix,
-	).Err(); err != nil {
+	deleteRow := func(tx *redis.Tx) error {
+		existing, getErr := tx.Get(ctx, key).Result()
+		if getErr != nil && !errors.Is(getErr, redis.Nil) {
+			return fmt.Errorf("failed to read upstream tokens: %w", getErr)
+		}
+
+		userSetKey := ""
+		if userID, _ := extractStoredUpstreamFields(existing); userID != "" {
+			// The user set is known only after reading the row, so it joins the
+			// watch here. It shares the {ns:name} hash tag with the row.
+			userSetKey = userSetKeyPrefix + userID
+			if err := tx.Watch(ctx, userSetKey).Err(); err != nil {
+				return fmt.Errorf("failed to watch upstream user set: %w", err)
+			}
+		}
+
+		if err := requireSetOrNone(ctx, tx, idxKey, "upstream session index key"); err != nil {
+			return err
+		}
+		if userSetKey != "" {
+			if err := requireSetOrNone(ctx, tx, userSetKey, "upstream user set key"); err != nil {
+				return err
+			}
+		}
+
+		_, pipeErr := tx.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+			pipe.Del(ctx, key)
+			pipe.SRem(ctx, idxKey, key)
+			if userSetKey != "" {
+				pipe.SRem(ctx, userSetKey, key)
+			}
+			return nil
+		})
+		return pipeErr
+	}
+
+	var err error
+	for attempt := 0; attempt < maxStoreUpstreamTokensRetries; attempt++ {
+		err = s.client.Watch(ctx, deleteRow, key, idxKey)
+		if !errors.Is(err, redis.TxFailedErr) {
+			break
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("failed to delete upstream tokens for provider: %w", err)
+	}
+	return nil
+}
+
+// requireSetOrNone returns a WRONGTYPE error when key holds a value that is not
+// a set. A missing key is accepted. DocPlanner fork.
+func requireSetOrNone(ctx context.Context, tx *redis.Tx, key, what string) error {
+	keyType, err := tx.Type(ctx, key).Result()
+	if err != nil {
+		return fmt.Errorf("failed to read the type of the %s: %w", what, err)
+	}
+	if keyType != "set" && keyType != "none" {
+		return fmt.Errorf("WRONGTYPE %s is not a set", what)
 	}
 	return nil
 }

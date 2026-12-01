@@ -6540,11 +6540,16 @@ func TestRedisStorage_DeleteUpstreamTokensForProvider_Atomic(t *testing.T) {
 	// A non-atomic delete reads or removes the row with a standalone command,
 	// leaving a window in which a concurrent store under a different owner
 	// lands before the index cleanup. The hook stores the row as user-2 right
-	// after any standalone command naming the row; with a single Lua script
-	// the key only appears inside EVAL/EVALSHA, so the hook must never fire.
-	// The fired count is the regression guard; the invariant checks only
-	// confirm the final state is consistent.
-	t.Run("delete sends no standalone command on the row", func(t *testing.T) {
+	// after any standalone command naming the row.
+	//
+	// DocPlanner fork: the delete runs with WATCH/MULTI instead of one Lua
+	// script (Dragonfly rejects the script's undeclared user-set key), so its
+	// GET of the row is a standalone command and the hook fires once. The
+	// concurrent store then changes a watched key, EXEC fails, and the retry
+	// deletes the user-2 row with its index members. The invariant checks are
+	// the regression guard: no index may point at a missing row, and no row may
+	// be missing from its indexes.
+	t.Run("concurrent store during delete keeps the indexes consistent", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			other := NewRedisStorageWithClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "test:auth:")
 			t.Cleanup(func() { _ = other.Close() })
@@ -6566,7 +6571,8 @@ func TestRedisStorage_DeleteUpstreamTokensForProvider_Atomic(t *testing.T) {
 			assert.Equal(t, row, idx, "row exists=%v but session index member=%v", row, idx)
 			assert.Equal(t, row, user2, "row exists=%v but user-2 set member=%v", row, user2)
 			assert.False(t, user1, "user-1 set must not reference the row")
-			assert.Zero(t, hook.fired.Load(), "delete must be a single script, not a standalone command on the row")
+			assert.False(t, row, "the retried delete must remove the concurrently stored row")
+			assert.Equal(t, int32(1), hook.fired.Load(), "the store must have landed between the GET and EXEC")
 		})
 	})
 }
