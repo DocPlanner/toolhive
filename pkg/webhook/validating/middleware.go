@@ -91,7 +91,10 @@ func CreateMiddleware(config *types.MiddlewareConfig, runner types.MiddlewareRun
 func createValidatingHandler(executors []clientExecutor, serverName, transport string) types.MiddlewareFunction {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Skip if it's not a parsed MCP request or if this is a client response.
+			// The configured chain MUST place MCP parsing before this middleware.
+			// A nil POST context may be an admitted response or a missing-parser
+			// misconfiguration. These controls do not apply to non-POST traffic.
+			// Fork: an admitted client reply is published with IsClientResponse.
 			parsedMCP := mcp.GetParsedMCPRequest(r.Context())
 			if parsedMCP == nil || parsedMCP.IsClientResponse() {
 				next.ServeHTTP(w, r)

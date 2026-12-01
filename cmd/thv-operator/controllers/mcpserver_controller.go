@@ -63,8 +63,25 @@ type MCPServerReconciler struct {
 }
 
 func (*MCPServerReconciler) buildSessionRedisCredentialEnvVars(mcpServer *mcpv1beta1.MCPServer) []corev1.EnvVar {
-	if mcpServer.Spec.SessionStorage == nil ||
-		mcpServer.Spec.SessionStorage.Provider != mcpv1beta1.SessionStorageProviderRedis {
+	if mcpServer.Spec.SessionStorage == nil {
+		// Upstream global default: password only, from TOOLHIVE_DEFAULT_REDIS_SECRET_NAME.
+		def := ctrlutil.ReadDefaultRedisConfig()
+		if def == nil || def.SecretName == "" {
+			return nil
+		}
+		return []corev1.EnvVar{{
+			Name: vmcpconfig.RedisPasswordEnvVar,
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: def.SecretName},
+					Key:                  def.SecretKey,
+				},
+			},
+		}}
+	}
+	// spec.sessionStorage was set explicitly: never fall through to the
+	// global default, whatever the provider.
+	if mcpServer.Spec.SessionStorage.Provider != mcpv1beta1.SessionStorageProviderRedis {
 		return nil
 	}
 

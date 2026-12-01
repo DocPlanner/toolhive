@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/exp/jsonrpc2"
 )
 
 func TestParsingMiddleware(t *testing.T) {
@@ -121,12 +122,16 @@ func TestParsingMiddleware(t *testing.T) {
 			expectParsed: false,
 		},
 		{
-			name:         "non-JSON content type - not parsed",
-			method:       "POST",
-			path:         "/messages",
-			contentType:  "text/plain",
-			body:         "not json",
-			expectParsed: false,
+			name:           "non-JSON content type - parsed",
+			method:         "POST",
+			path:           "/messages",
+			contentType:    "text/plain",
+			body:           `{"jsonrpc":"2.0","id":1,"method":"ping"}`,
+			expectParsed:   true,
+			expectedMethod: "ping",
+			expectedID:     int64(1),
+			expectedResID:  "ping",
+			expectedIsReq:  true,
 		},
 		{
 			name:           "SSE endpoint - parsed",
@@ -275,11 +280,80 @@ func TestParsingMiddleware(t *testing.T) {
 	}
 }
 
-func TestParseMCPRequest_LeadingBOM(t *testing.T) {
+func TestParsingMiddlewareRejectsAmbiguousJSON(t *testing.T) {
 	t.Parallel()
 
-	parsed := parseMCPRequest([]byte("\xEF\xBB\xBF" +
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`
+	nextCalled := false
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		nextCalled = true
+	})
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	ParsingMiddleware(next).ServeHTTP(recorder, req)
+
+	assert.False(t, nextCalled)
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"))
+	assert.NotContains(t, recorder.Body.String(), "allowed")
+	assert.NotContains(t, recorder.Body.String(), "denied")
+
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &response))
+	assert.Equal(t, "2.0", response["jsonrpc"])
+	_, hasID := response["id"]
+	assert.False(t, hasID)
+	errorBody, ok := response["error"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(CodeInvalidRequest), errorBody["code"])
+	assert.Equal(t, "Invalid Request", errorBody["message"])
+}
+
+func TestParsingMiddlewareRejectsBOMPrefixedAmbiguousJSON(t *testing.T) {
+	t.Parallel()
+
+	body := "\xEF\xBB\xBF" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`
+	nextCalled := false
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		nextCalled = true
+	})
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	recorder := httptest.NewRecorder()
+
+	ParsingMiddleware(next).ServeHTTP(recorder, req)
+
+	assert.Equal(t, http.StatusBadRequest, recorder.Code)
+	assert.False(t, nextCalled)
+}
+
+func TestParsingMiddlewarePreservesValidBody(t *testing.T) {
+	t.Parallel()
+
+	body := `{"jsonrpc":"2.0", "id":9007199254740993, "method":"tools/call", "params":{"name":"weather","extension":{"keep":true}}}`
+	var forwarded []byte
+	next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var err error
+		forwarded, err = io.ReadAll(r.Body)
+		require.NoError(t, err)
+	})
+	req := httptest.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	ParsingMiddleware(next).ServeHTTP(httptest.NewRecorder(), req)
+
+	assert.Equal(t, []byte(body), forwarded)
+}
+
+func TestParsedMCPMessage_LeadingBOM(t *testing.T) {
+	t.Parallel()
+
+	msg, err := DecodeMessage([]byte("\xEF\xBB\xBF" +
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`))
+	require.NoError(t, err)
+	parsed := parsedMCPMessage(msg)
 
 	require.NotNil(t, parsed)
 	assert.Equal(t, "tools/call", parsed.Method)
@@ -305,10 +379,6 @@ func TestParsingMiddlewareRejectsBatch(t *testing.T) {
 		{
 			name: "empty batch",
 			body: `[]`,
-		},
-		{
-			name: "malformed batch (unterminated array)",
-			body: `[{"jsonrpc":"2.0","id":1,"method":"tools/call"`,
 		},
 	}
 
@@ -1501,7 +1571,7 @@ func TestShouldParseMCPRequest(t *testing.T) {
 			method:      "POST",
 			path:        "/messages",
 			contentType: "text/plain",
-			expected:    false,
+			expected:    true,
 		},
 		{
 			name:        "POST to SSE endpoint",
@@ -1566,30 +1636,32 @@ func TestShouldParseMCPRequest(t *testing.T) {
 	}
 }
 
-func TestParseMCPRequestWithInvalidJSON(t *testing.T) {
+func TestParsedMCPMessageWithoutRequest(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
-		name     string
-		body     string
-		wantNil  bool
-		checkReq func(*testing.T, *ParsedMCPRequest)
+		name         string
+		body         string
+		wantParseErr bool
+		checkReq     func(*testing.T, *ParsedMCPRequest)
 	}{
 		{
-			name:    "empty body",
-			body:    "",
-			wantNil: true,
+			name:         "empty body",
+			body:         "",
+			wantParseErr: true,
 		},
 		{
-			name:    "invalid JSON",
-			body:    "not json",
-			wantNil: true,
+			name:         "invalid JSON",
+			body:         "not json",
+			wantParseErr: true,
 		},
 		{
+			// Fork: client replies are published as non-requests (IsClientResponse).
 			name: "JSON-RPC response instead of request",
 			body: `{"jsonrpc":"2.0","id":1,"result":{"success":true}}`,
 			checkReq: func(t *testing.T, r *ParsedMCPRequest) {
 				t.Helper()
 				assert.False(t, r.IsRequest)
+				assert.True(t, r.IsClientResponse())
 			},
 		},
 		{
@@ -1598,6 +1670,7 @@ func TestParseMCPRequestWithInvalidJSON(t *testing.T) {
 			checkReq: func(t *testing.T, r *ParsedMCPRequest) {
 				t.Helper()
 				assert.False(t, r.IsRequest)
+				assert.True(t, r.IsClientResponse())
 			},
 		},
 	}
@@ -1605,13 +1678,16 @@ func TestParseMCPRequestWithInvalidJSON(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			result := parseMCPRequest([]byte(tt.body))
-			if tt.wantNil {
-				assert.Nil(t, result)
-			} else {
-				require.NotNil(t, result)
-				tt.checkReq(t, result)
+			msg, err := DecodeMessage([]byte(tt.body))
+			if tt.wantParseErr {
+				require.ErrorIs(t, err, jsonrpc2.ErrParse)
+				require.Nil(t, msg)
+				return
 			}
+			require.NoError(t, err)
+			result := parsedMCPMessage(msg)
+			require.NotNil(t, result)
+			tt.checkReq(t, result)
 		})
 	}
 }
@@ -1704,13 +1780,8 @@ func TestParsingMiddlewareErrorHandling(t *testing.T) {
 			// Execute the middleware
 			middleware.ServeHTTP(w, req)
 
-			// Check if parsing occurred as expected
-			parsed := GetParsedMCPRequest(capturedCtx)
-			if tt.expectParsed {
-				assert.NotNil(t, parsed)
-			} else {
-				assert.Nil(t, parsed)
-			}
+			assert.Nil(t, capturedCtx, "invalid bodies must not reach the handler")
+			assert.Equal(t, http.StatusBadRequest, w.Code)
 		})
 	}
 }
@@ -2061,6 +2132,28 @@ func TestRepublishParsedMCPRequest(t *testing.T) {
 			require.NotNil(t, oldParsed)
 			assert.Equal(t, "old-tool", oldParsed.ResourceID)
 		})
+	}
+}
+
+func TestRepublishParsedMCPRequestRejectsAmbiguousBody(t *testing.T) {
+	t.Parallel()
+
+	req := httptest.NewRequest(http.MethodPost, "/messages", nil)
+	for _, body := range [][]byte{
+		[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`),
+		[]byte("\xEF\xBB\xBF" + `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`),
+		[]byte(`{"padding":1e1000,"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"}}`),
+		[]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"allowed","Name":"denied"},"padding":1e1000}`),
+	} {
+		republished, err := RepublishParsedMCPRequest(req, body)
+
+		require.Error(t, err)
+		assert.Nil(t, republished)
+		var coded CodedError
+		require.ErrorAs(t, err, &coded)
+		assert.Equal(t, CodeInvalidRequest, coded.Code())
+		assert.Equal(t, "Invalid Request", err.Error())
+		assert.Empty(t, coded.Data())
 	}
 }
 

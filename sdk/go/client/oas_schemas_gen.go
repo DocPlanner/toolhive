@@ -937,6 +937,10 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	// authorization requests. Useful for provider-specific parameters like
 	// Google's access_type=offline.
 	AdditionalAuthorizationParams OptAuthenticationOAuth2UpstreamRunConfigAdditionalAuthorizationParams `json:"additional_authorization_params"`
+	// AdditionalTokenParams are extra form-body parameters to include in
+	// token requests (authorization code exchange and refresh). Useful for
+	// providers that enforce RFC 8707 resource indicators on token requests.
+	AdditionalTokenParams OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams `json:"additional_token_params"`
 	// AllowPrivateIPs permits the upstream provider's HTTP client to connect to
 	// private IP ranges (RFC-1918, link-local). When DCRConfig is set, this
 	// also gates the DCR discovery and registration calls made on this
@@ -969,7 +973,12 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 	// available. Never set this in production.
 	InsecureAllowHTTP OptBool `json:"insecure_allow_http"`
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
-	// When not specified, defaults to `{issuer}/oauth/callback`.
+	// For a DCR upstream (dcr_config set) an empty value is resolved to
+	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
+	// specify it. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// bound to the browser that started the login by a host-only cookie, so a
+	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI OptString `json:"redirect_uri"`
 	// Scopes are the OAuth scopes to request from the upstream IDP.
 	Scopes []string `json:"scopes"`
@@ -988,6 +997,11 @@ type AuthenticationOAuth2UpstreamRunConfig struct {
 // GetAdditionalAuthorizationParams returns the value of AdditionalAuthorizationParams.
 func (s *AuthenticationOAuth2UpstreamRunConfig) GetAdditionalAuthorizationParams() OptAuthenticationOAuth2UpstreamRunConfigAdditionalAuthorizationParams {
 	return s.AdditionalAuthorizationParams
+}
+
+// GetAdditionalTokenParams returns the value of AdditionalTokenParams.
+func (s *AuthenticationOAuth2UpstreamRunConfig) GetAdditionalTokenParams() OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams {
+	return s.AdditionalTokenParams
 }
 
 // GetAllowPrivateIps returns the value of AllowPrivateIps.
@@ -1068,6 +1082,11 @@ func (s *AuthenticationOAuth2UpstreamRunConfig) GetUserinfo() OptAuthenticationU
 // SetAdditionalAuthorizationParams sets the value of AdditionalAuthorizationParams.
 func (s *AuthenticationOAuth2UpstreamRunConfig) SetAdditionalAuthorizationParams(val OptAuthenticationOAuth2UpstreamRunConfigAdditionalAuthorizationParams) {
 	s.AdditionalAuthorizationParams = val
+}
+
+// SetAdditionalTokenParams sets the value of AdditionalTokenParams.
+func (s *AuthenticationOAuth2UpstreamRunConfig) SetAdditionalTokenParams(val OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) {
+	s.AdditionalTokenParams = val
 }
 
 // SetAllowPrivateIps sets the value of AllowPrivateIps.
@@ -1159,6 +1178,20 @@ func (s *AuthenticationOAuth2UpstreamRunConfigAdditionalAuthorizationParams) ini
 	return m
 }
 
+// AdditionalTokenParams are extra form-body parameters to include in
+// token requests (authorization code exchange and refresh). Useful for
+// providers that enforce RFC 8707 resource indicators on token requests.
+type AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams map[string]string
+
+func (s *AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) init() AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams {
+	m := *s
+	if m == nil {
+		m = map[string]string{}
+		*s = m
+	}
+	return m
+}
+
 // OIDCConfig contains OIDC-specific configuration.
 // Required when Type is "oidc", must be nil when Type is "oauth2".
 // Ref: #/components/schemas/AuthenticationOIDCUpstreamRunConfig
@@ -1167,6 +1200,10 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 	// authorization requests. Useful for provider-specific parameters like
 	// Google's access_type=offline.
 	AdditionalAuthorizationParams OptAuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams `json:"additional_authorization_params"`
+	// AdditionalTokenParams are extra form-body parameters to include in
+	// token requests (authorization code exchange and refresh). Useful for
+	// providers that enforce RFC 8707 resource indicators on token requests.
+	AdditionalTokenParams OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams `json:"additional_token_params"`
 	// AllowPrivateIPs permits the OIDC discovery and token HTTP clients to
 	// connect to private IP ranges (RFC-1918, link-local). Use only when the
 	// upstream is hosted inside the same cluster and has no public endpoint.
@@ -1193,7 +1230,12 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 	// Must be a valid HTTPS URL.
 	IssuerURL OptString `json:"issuer_url"`
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
-	// When not specified, defaults to `{issuer}/oauth/callback`.
+	// For a DCR upstream (dcr_config set) an empty value is resolved to
+	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
+	// specify it. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// bound to the browser that started the login by a host-only cookie, so a
+	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI OptString `json:"redirect_uri"`
 	// Scopes are the OAuth scopes to request from the upstream IDP.
 	// If not specified, defaults to ["openid", "offline_access"].
@@ -1211,6 +1253,11 @@ type AuthenticationOIDCUpstreamRunConfig struct {
 // GetAdditionalAuthorizationParams returns the value of AdditionalAuthorizationParams.
 func (s *AuthenticationOIDCUpstreamRunConfig) GetAdditionalAuthorizationParams() OptAuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams {
 	return s.AdditionalAuthorizationParams
+}
+
+// GetAdditionalTokenParams returns the value of AdditionalTokenParams.
+func (s *AuthenticationOIDCUpstreamRunConfig) GetAdditionalTokenParams() OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams {
+	return s.AdditionalTokenParams
 }
 
 // GetAllowPrivateIps returns the value of AllowPrivateIps.
@@ -1276,6 +1323,11 @@ func (s *AuthenticationOIDCUpstreamRunConfig) GetUserinfoOverride() OptAuthentic
 // SetAdditionalAuthorizationParams sets the value of AdditionalAuthorizationParams.
 func (s *AuthenticationOIDCUpstreamRunConfig) SetAdditionalAuthorizationParams(val OptAuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams) {
 	s.AdditionalAuthorizationParams = val
+}
+
+// SetAdditionalTokenParams sets the value of AdditionalTokenParams.
+func (s *AuthenticationOIDCUpstreamRunConfig) SetAdditionalTokenParams(val OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) {
+	s.AdditionalTokenParams = val
 }
 
 // SetAllowPrivateIps sets the value of AllowPrivateIps.
@@ -1352,6 +1404,20 @@ func (s *AuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams) init(
 	return m
 }
 
+// AdditionalTokenParams are extra form-body parameters to include in
+// token requests (authorization code exchange and refresh). Useful for
+// providers that enforce RFC 8707 resource indicators on token requests.
+type AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams map[string]string
+
+func (s *AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) init() AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams {
+	m := *s
+	if m == nil {
+		m = map[string]string{}
+		*s = m
+	}
+	return m
+}
+
 // EmbeddedAuthServerConfig contains configuration for the embedded OAuth2/OIDC authorization server.
 // When set, the proxy runner will start an embedded auth server that delegates to upstream IDPs.
 // This is the serializable RunConfig; secrets are referenced by file paths or env var names.
@@ -1418,6 +1484,15 @@ type AuthenticationRunConfig struct {
 	// via RFC 8693 token exchange. Specified as a Go duration string (e.g., "15m").
 	// If empty, defaults to 15 minutes.
 	DelegationTokenLifespan OptString `json:"delegation_token_lifespan"`
+	// DeviceFlowEnabled enables the RFC 8628 OAuth 2.0 Device Authorization
+	// Grant: POST /oauth/device_authorization is mounted and
+	// urn:ietf:params:oauth:grant-type:device_code is registered at the
+	// token endpoint and advertised in discovery. The minimum polling
+	// interval (RFC 8628 Section 3.5) is fixed at
+	// oauthserver.DefaultDeviceCodeInterval; this is a deliberate
+	// simplification to keep this config surface minimal — a future
+	// increment may add an override.
+	DeviceFlowEnabled OptBool `json:"device_flow_enabled"`
 	// DisableUpstreamTokenInjection prevents the upstream swap middleware from being added.
 	// When true, the embedded auth server handles OAuth flows for clients, but instead of
 	// injecting upstream IdP tokens the proxy strips the client's credential headers
@@ -1549,6 +1624,11 @@ func (s *AuthenticationRunConfig) GetDelegationTokenLifespan() OptString {
 	return s.DelegationTokenLifespan
 }
 
+// GetDeviceFlowEnabled returns the value of DeviceFlowEnabled.
+func (s *AuthenticationRunConfig) GetDeviceFlowEnabled() OptBool {
+	return s.DeviceFlowEnabled
+}
+
 // GetDisableUpstreamTokenInjection returns the value of DisableUpstreamTokenInjection.
 func (s *AuthenticationRunConfig) GetDisableUpstreamTokenInjection() OptBool {
 	return s.DisableUpstreamTokenInjection
@@ -1662,6 +1742,11 @@ func (s *AuthenticationRunConfig) SetDelegateClients(val []AuthenticationDelegat
 // SetDelegationTokenLifespan sets the value of DelegationTokenLifespan.
 func (s *AuthenticationRunConfig) SetDelegationTokenLifespan(val OptString) {
 	s.DelegationTokenLifespan = val
+}
+
+// SetDeviceFlowEnabled sets the value of DeviceFlowEnabled.
+func (s *AuthenticationRunConfig) SetDeviceFlowEnabled(val OptBool) {
+	s.DeviceFlowEnabled = val
 }
 
 // SetDisableUpstreamTokenInjection sets the value of DisableUpstreamTokenInjection.
@@ -6873,6 +6958,52 @@ func (o OptAuthenticationOAuth2UpstreamRunConfigAdditionalAuthorizationParams) O
 	return d
 }
 
+// NewOptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams returns new OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams with value set to v.
+func NewOptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams(v AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams {
+	return OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams is optional AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams.
+type OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams struct {
+	Value AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams
+	Set   bool
+}
+
+// IsSet returns true if OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams was set.
+func (o OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) Reset() {
+	var v AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) SetTo(v AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) Get() (v AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptAuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) Or(d AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams) AuthenticationOAuth2UpstreamRunConfigAdditionalTokenParams {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
 // NewOptAuthenticationOIDCUpstreamRunConfig returns new OptAuthenticationOIDCUpstreamRunConfig with value set to v.
 func NewOptAuthenticationOIDCUpstreamRunConfig(v AuthenticationOIDCUpstreamRunConfig) OptAuthenticationOIDCUpstreamRunConfig {
 	return OptAuthenticationOIDCUpstreamRunConfig{
@@ -6961,6 +7092,52 @@ func (o OptAuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams) Get
 
 // Or returns value if set, or given parameter if does not.
 func (o OptAuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams) Or(d AuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams) AuthenticationOIDCUpstreamRunConfigAdditionalAuthorizationParams {
+	if v, ok := o.Get(); ok {
+		return v
+	}
+	return d
+}
+
+// NewOptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams returns new OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams with value set to v.
+func NewOptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams(v AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams {
+	return OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams{
+		Value: v,
+		Set:   true,
+	}
+}
+
+// OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams is optional AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams.
+type OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams struct {
+	Value AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams
+	Set   bool
+}
+
+// IsSet returns true if OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams was set.
+func (o OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) IsSet() bool { return o.Set }
+
+// Reset unsets value.
+func (o *OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) Reset() {
+	var v AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams
+	o.Value = v
+	o.Set = false
+}
+
+// SetTo sets value to v.
+func (o *OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) SetTo(v AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) {
+	o.Set = true
+	o.Value = v
+}
+
+// Get returns value and boolean that denotes whether value was set.
+func (o OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) Get() (v AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams, ok bool) {
+	if !o.Set {
+		return v, false
+	}
+	return o.Value, true
+}
+
+// Or returns value if set, or given parameter if does not.
+func (o OptAuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) Or(d AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams) AuthenticationOIDCUpstreamRunConfigAdditionalTokenParams {
 	if v, ok := o.Get(); ok {
 		return v
 	}
@@ -19137,8 +19314,8 @@ type SkillsUpgradeOutcome struct {
 	Error OptString `json:"error"`
 	// Name is the skill name.
 	Name OptString `json:"name"`
-	// NewDigest is the digest the source currently resolves to. Equal to
-	// OldDigest when Status is UpgradeStatusUpToDate.
+	// NewDigest is the digest the source currently resolves to. It may equal
+	// OldDigest when only the resolved reference or trust material changed.
 	NewDigest OptString `json:"new_digest"`
 	// NewResolvedReference is the new resolvedReference when it changed.
 	NewResolvedReference OptString `json:"new_resolved_reference"`
@@ -19149,6 +19326,9 @@ type SkillsUpgradeOutcome struct {
 	OldDigest OptString              `json:"old_digest"`
 	Reason    OptSkillsFailureReason `json:"reason"`
 	Status    OptSkillsUpgradeStatus `json:"status"`
+	// TrustAnchorChanged reports that the operation selected a different
+	// verified provenance or unsigned trust state than the lock recorded.
+	TrustAnchorChanged OptBool `json:"trust_anchor_changed"`
 }
 
 // GetError returns the value of Error.
@@ -19191,6 +19371,11 @@ func (s *SkillsUpgradeOutcome) GetStatus() OptSkillsUpgradeStatus {
 	return s.Status
 }
 
+// GetTrustAnchorChanged returns the value of TrustAnchorChanged.
+func (s *SkillsUpgradeOutcome) GetTrustAnchorChanged() OptBool {
+	return s.TrustAnchorChanged
+}
+
 // SetError sets the value of Error.
 func (s *SkillsUpgradeOutcome) SetError(val OptString) {
 	s.Error = val
@@ -19231,6 +19416,11 @@ func (s *SkillsUpgradeOutcome) SetStatus(val OptSkillsUpgradeStatus) {
 	s.Status = val
 }
 
+// SetTrustAnchorChanged sets the value of TrustAnchorChanged.
+func (s *SkillsUpgradeOutcome) SetTrustAnchorChanged(val OptBool) {
+	s.TrustAnchorChanged = val
+}
+
 // Ref: #/components/schemas/SkillsUpgradeResult
 type SkillsUpgradeResult struct {
 	// Outcomes contains one entry per skill considered for upgrade.
@@ -19256,6 +19446,7 @@ type SkillsUpgradeStatus string
 const (
 	SkillsUpgradeStatusUpgraded            SkillsUpgradeStatus = "upgraded"
 	SkillsUpgradeStatusUpToDate            SkillsUpgradeStatus = "up-to-date"
+	SkillsUpgradeStatusTrustUpdated        SkillsUpgradeStatus = "trust-updated"
 	SkillsUpgradeStatusNotUpgradable       SkillsUpgradeStatus = "not-upgradable"
 	SkillsUpgradeStatusRefChangeBlocked    SkillsUpgradeStatus = "ref-change-blocked"
 	SkillsUpgradeStatusSignerChangeBlocked SkillsUpgradeStatus = "signer-change-blocked"
@@ -19267,6 +19458,7 @@ func (SkillsUpgradeStatus) AllValues() []SkillsUpgradeStatus {
 	return []SkillsUpgradeStatus{
 		SkillsUpgradeStatusUpgraded,
 		SkillsUpgradeStatusUpToDate,
+		SkillsUpgradeStatusTrustUpdated,
 		SkillsUpgradeStatusNotUpgradable,
 		SkillsUpgradeStatusRefChangeBlocked,
 		SkillsUpgradeStatusSignerChangeBlocked,
@@ -19280,6 +19472,8 @@ func (s SkillsUpgradeStatus) MarshalText() ([]byte, error) {
 	case SkillsUpgradeStatusUpgraded:
 		return []byte(s), nil
 	case SkillsUpgradeStatusUpToDate:
+		return []byte(s), nil
+	case SkillsUpgradeStatusTrustUpdated:
 		return []byte(s), nil
 	case SkillsUpgradeStatusNotUpgradable:
 		return []byte(s), nil
@@ -19302,6 +19496,9 @@ func (s *SkillsUpgradeStatus) UnmarshalText(data []byte) error {
 		return nil
 	case SkillsUpgradeStatusUpToDate:
 		*s = SkillsUpgradeStatusUpToDate
+		return nil
+	case SkillsUpgradeStatusTrustUpdated:
+		*s = SkillsUpgradeStatusTrustUpdated
 		return nil
 	case SkillsUpgradeStatusNotUpgradable:
 		*s = SkillsUpgradeStatusNotUpgradable
@@ -19721,6 +19918,8 @@ type SyncPluginsRequest struct {
 	ProjectRoot OptString `json:"project_root"`
 	// Prune removes project-scoped plugins installed but not present in the lock file.
 	Prune OptBool `json:"prune"`
+	// PublicKey supplies the cosign public key for key-signed adoption.
+	PublicKey OptString `json:"public_key"`
 }
 
 // GetAdopt returns the value of Adopt.
@@ -19753,6 +19952,11 @@ func (s *SyncPluginsRequest) GetPrune() OptBool {
 	return s.Prune
 }
 
+// GetPublicKey returns the value of PublicKey.
+func (s *SyncPluginsRequest) GetPublicKey() OptString {
+	return s.PublicKey
+}
+
 // SetAdopt sets the value of Adopt.
 func (s *SyncPluginsRequest) SetAdopt(val OptBool) {
 	s.Adopt = val
@@ -19781,6 +19985,11 @@ func (s *SyncPluginsRequest) SetProjectRoot(val OptString) {
 // SetPrune sets the value of Prune.
 func (s *SyncPluginsRequest) SetPrune(val OptBool) {
 	s.Prune = val
+}
+
+// SetPublicKey sets the value of PublicKey.
+func (s *SyncPluginsRequest) SetPublicKey(val OptString) {
+	s.PublicKey = val
 }
 
 type SyncSkillBadRequestApplicationJSON string
@@ -19816,6 +20025,8 @@ type SyncSkillsRequest struct {
 	ProjectRoot OptString `json:"project_root"`
 	// Prune removes project-scoped skills installed but not present in the lock file.
 	Prune OptBool `json:"prune"`
+	// PublicKey supplies the cosign public key for key-signed adoption.
+	PublicKey OptString `json:"public_key"`
 }
 
 // GetAdopt returns the value of Adopt.
@@ -19848,6 +20059,11 @@ func (s *SyncSkillsRequest) GetPrune() OptBool {
 	return s.Prune
 }
 
+// GetPublicKey returns the value of PublicKey.
+func (s *SyncSkillsRequest) GetPublicKey() OptString {
+	return s.PublicKey
+}
+
 // SetAdopt sets the value of Adopt.
 func (s *SyncSkillsRequest) SetAdopt(val OptBool) {
 	s.Adopt = val
@@ -19876,6 +20092,11 @@ func (s *SyncSkillsRequest) SetProjectRoot(val OptString) {
 // SetPrune sets the value of Prune.
 func (s *SyncSkillsRequest) SetPrune(val OptBool) {
 	s.Prune = val
+}
+
+// SetPublicKey sets the value of PublicKey.
+func (s *SyncSkillsRequest) SetPublicKey(val OptString) {
+	s.PublicKey = val
 }
 
 // DEPRECATED: Middleware configuration.
@@ -21370,6 +21591,8 @@ type UpgradePluginsRequest struct {
 	Preview OptBool `json:"preview"`
 	// ProjectRoot is the project root path whose lock file should be upgraded.
 	ProjectRoot OptString `json:"project_root"`
+	// PublicKey proposes a cosign public key as the replacement trust anchor.
+	PublicKey OptString `json:"public_key"`
 }
 
 // GetAllowRefChange returns the value of AllowRefChange.
@@ -21407,6 +21630,11 @@ func (s *UpgradePluginsRequest) GetProjectRoot() OptString {
 	return s.ProjectRoot
 }
 
+// GetPublicKey returns the value of PublicKey.
+func (s *UpgradePluginsRequest) GetPublicKey() OptString {
+	return s.PublicKey
+}
+
 // SetAllowRefChange sets the value of AllowRefChange.
 func (s *UpgradePluginsRequest) SetAllowRefChange(val OptBool) {
 	s.AllowRefChange = val
@@ -21440,6 +21668,11 @@ func (s *UpgradePluginsRequest) SetPreview(val OptBool) {
 // SetProjectRoot sets the value of ProjectRoot.
 func (s *UpgradePluginsRequest) SetProjectRoot(val OptString) {
 	s.ProjectRoot = val
+}
+
+// SetPublicKey sets the value of PublicKey.
+func (s *UpgradePluginsRequest) SetPublicKey(val OptString) {
+	s.PublicKey = val
 }
 
 // Request to apply an available upgrade to a workload. All fields are optional; an empty body
@@ -21519,7 +21752,7 @@ type UpgradeSkillsRequest struct {
 	// Clients lists target client identifiers. Empty means every
 	// skill-supporting client detected on this host.
 	Clients []string `json:"clients"`
-	// FailOnChanges exits with an error when any mutable source would upgrade.
+	// FailOnChanges reports content and trust changes without applying them.
 	FailOnChanges OptBool `json:"fail_on_changes"`
 	// Names restricts the upgrade to specific skill names. Empty means every entry.
 	Names []string `json:"names"`
@@ -21527,6 +21760,8 @@ type UpgradeSkillsRequest struct {
 	Preview OptBool `json:"preview"`
 	// ProjectRoot is the project root path whose lock file should be upgraded.
 	ProjectRoot OptString `json:"project_root"`
+	// PublicKey proposes a cosign public key as the replacement trust anchor.
+	PublicKey OptString `json:"public_key"`
 }
 
 // GetAllowRefChange returns the value of AllowRefChange.
@@ -21564,6 +21799,11 @@ func (s *UpgradeSkillsRequest) GetProjectRoot() OptString {
 	return s.ProjectRoot
 }
 
+// GetPublicKey returns the value of PublicKey.
+func (s *UpgradeSkillsRequest) GetPublicKey() OptString {
+	return s.PublicKey
+}
+
 // SetAllowRefChange sets the value of AllowRefChange.
 func (s *UpgradeSkillsRequest) SetAllowRefChange(val OptBool) {
 	s.AllowRefChange = val
@@ -21597,6 +21837,11 @@ func (s *UpgradeSkillsRequest) SetPreview(val OptBool) {
 // SetProjectRoot sets the value of ProjectRoot.
 func (s *UpgradeSkillsRequest) SetProjectRoot(val OptString) {
 	s.ProjectRoot = val
+}
+
+// SetPublicKey sets the value of PublicKey.
+func (s *UpgradeSkillsRequest) SetPublicKey(val OptString) {
+	s.PublicKey = val
 }
 
 type UpgradeWorkloadBadRequestApplicationJSON string

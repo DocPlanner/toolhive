@@ -2476,7 +2476,8 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 			State: "client-state", PKCEChallenge: "challenge", PKCEMethod: "S256",
 			Scopes: []string{"openid", "profile"}, InternalState: state,
 			UpstreamPKCEVerifier: "verifier", UpstreamNonce: "nonce",
-			SingleLeg: true, ChainUpstreams: []string{"provider-1", "provider-2"},
+			BrowserBindingHash: "binding-hash",
+			SingleLeg:          true, ChainUpstreams: []string{"provider-1", "provider-2"},
 			CreatedAt: time.Now(),
 		}
 	}
@@ -2491,6 +2492,7 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 			assert.Equal(t, pending.ClientID, retrieved.ClientID)
 			assert.Equal(t, pending.PKCEChallenge, retrieved.PKCEChallenge)
 			assert.Equal(t, pending.Scopes, retrieved.Scopes)
+			assert.Equal(t, pending.BrowserBindingHash, retrieved.BrowserBindingHash)
 			assert.Equal(t, pending.SingleLeg, retrieved.SingleLeg)
 			assert.Equal(t, pending.ChainUpstreams, retrieved.ChainUpstreams)
 		})
@@ -2501,6 +2503,8 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 		// "chain_upstreams" key must deserialise to an empty ChainUpstreams, which
 		// the callback treats as "no chain computed yet". A JSON tag rename or a
 		// DisallowUnknownFields flip would break this without failing another test.
+		// The same row has no "browser_binding_hash" key and must decode with an
+		// empty BrowserBindingHash, which the callback rejects as unbound.
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			legacyJSON := fmt.Sprintf(`{
 				"client_id": "legacy-client",
@@ -2526,6 +2530,7 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 			require.NotNil(t, retrieved)
 
 			assert.Empty(t, retrieved.ChainUpstreams, "legacy record must decode with empty ChainUpstreams")
+			assert.Empty(t, retrieved.BrowserBindingHash, "legacy record must decode with empty BrowserBindingHash")
 			// Sanity-check that unrelated fields still populate from the legacy blob.
 			assert.Equal(t, "legacy-client", retrieved.ClientID)
 			assert.Equal(t, "legacy-session", retrieved.SessionID)
@@ -2551,6 +2556,108 @@ func TestRedisStorage_PendingAuthorization(t *testing.T) {
 	t.Run("delete non-existent returns error", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
 			err := s.DeletePendingAuthorization(ctx, "non-existent")
+			requireRedisNotFoundError(t, err)
+		})
+	})
+}
+
+func TestRedisStorage_PendingDeviceLogin(t *testing.T) {
+	t.Parallel()
+
+	makePending := func() *PendingDeviceLogin {
+		return &PendingDeviceLogin{
+			DeviceCode: "device-code", UserCode: "USER-CODE",
+			UpstreamPKCEVerifier: "verifier", UpstreamNonce: "nonce",
+			BrowserBindingHash:   "binding-hash",
+			UpstreamProviderName: "provider-1", CreatedAt: time.Now(),
+		}
+	}
+
+	t.Run("store and load", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			pending := makePending()
+			require.NoError(t, s.StorePendingDeviceLogin(ctx, "state-1", pending))
+
+			retrieved, err := s.LoadPendingDeviceLogin(ctx, "state-1")
+			require.NoError(t, err)
+			assert.Equal(t, pending.DeviceCode, retrieved.DeviceCode)
+			assert.Equal(t, pending.UserCode, retrieved.UserCode)
+			assert.Equal(t, pending.UpstreamPKCEVerifier, retrieved.UpstreamPKCEVerifier)
+			assert.Equal(t, pending.UpstreamNonce, retrieved.UpstreamNonce)
+			assert.Equal(t, pending.BrowserBindingHash, retrieved.BrowserBindingHash)
+			assert.Equal(t, pending.UpstreamProviderName, retrieved.UpstreamProviderName)
+		})
+	})
+
+	t.Run("load non-existent", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			_, err := s.LoadPendingDeviceLogin(ctx, "non-existent")
+			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StorePendingDeviceLogin(ctx, "to-delete", makePending()))
+			require.NoError(t, s.DeletePendingDeviceLogin(ctx, "to-delete"))
+			_, err := s.LoadPendingDeviceLogin(ctx, "to-delete")
+			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("delete non-existent returns error", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			err := s.DeletePendingDeviceLogin(ctx, "non-existent")
+			requireRedisNotFoundError(t, err)
+		})
+	})
+}
+
+func TestRedisStorage_PendingDeviceConfirmation(t *testing.T) {
+	t.Parallel()
+
+	makePending := func() *PendingDeviceConfirmation {
+		return &PendingDeviceConfirmation{
+			DeviceCode: "device-code", UserCode: "USER-CODE",
+			ResolvedUserID: "user-1", ResolvedUserName: "Ada Lovelace",
+			ResolvedUserEmail: "ada@example.com", CreatedAt: time.Now(),
+		}
+	}
+
+	t.Run("store and load", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			pending := makePending()
+			require.NoError(t, s.StorePendingDeviceConfirmation(ctx, "token-1", pending))
+
+			retrieved, err := s.LoadPendingDeviceConfirmation(ctx, "token-1")
+			require.NoError(t, err)
+			assert.Equal(t, pending.DeviceCode, retrieved.DeviceCode)
+			assert.Equal(t, pending.UserCode, retrieved.UserCode)
+			assert.Equal(t, pending.ResolvedUserID, retrieved.ResolvedUserID)
+			assert.Equal(t, pending.ResolvedUserName, retrieved.ResolvedUserName)
+			assert.Equal(t, pending.ResolvedUserEmail, retrieved.ResolvedUserEmail)
+		})
+	})
+
+	t.Run("load non-existent", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			_, err := s.LoadPendingDeviceConfirmation(ctx, "non-existent")
+			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("delete", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StorePendingDeviceConfirmation(ctx, "to-delete", makePending()))
+			require.NoError(t, s.DeletePendingDeviceConfirmation(ctx, "to-delete"))
+			_, err := s.LoadPendingDeviceConfirmation(ctx, "to-delete")
+			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("delete non-existent returns error", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			err := s.DeletePendingDeviceConfirmation(ctx, "non-existent")
 			requireRedisNotFoundError(t, err)
 		})
 	})
@@ -2961,7 +3068,7 @@ func TestRedisStorage_TTLHandling(t *testing.T) {
 	t.Run("pending authorizations expire automatically", func(t *testing.T) {
 		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
 			pending := &PendingAuthorization{
-				ClientID: "test", State: "state", CreatedAt: time.Now(),
+				ClientID: "test", State: "state", BrowserBindingHash: "binding-hash", CreatedAt: time.Now(),
 			}
 			require.NoError(t, s.StorePendingAuthorization(ctx, "expire-me", pending))
 
@@ -2975,6 +3082,283 @@ func TestRedisStorage_TTLHandling(t *testing.T) {
 			// Should be gone after TTL
 			_, err = s.LoadPendingAuthorization(ctx, "expire-me")
 			requireRedisNotFoundError(t, err)
+		})
+	})
+
+	t.Run("device requests expire automatically", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			device := &DeviceRequest{
+				DeviceCode: "expire-device", UserCode: "EXPIRE-USER",
+				ClientID: "test", Status: DeviceRequestStatusPending, CreatedAt: time.Now(),
+			}
+			require.NoError(t, s.StoreDeviceRequest(ctx, device))
+
+			// Should exist initially, by both keys.
+			_, err := s.LoadDeviceRequestByDeviceCode(ctx, "expire-device")
+			require.NoError(t, err)
+			_, err = s.LoadDeviceRequestByUserCode(ctx, "EXPIRE-USER")
+			require.NoError(t, err)
+
+			// Fast-forward past default TTL (10 minutes)
+			mr.FastForward(15 * time.Minute)
+
+			// Should be gone after TTL
+			_, err = s.LoadDeviceRequestByDeviceCode(ctx, "expire-device")
+			require.ErrorIs(t, err, ErrNotFound)
+			_, err = s.LoadDeviceRequestByUserCode(ctx, "EXPIRE-USER")
+			require.ErrorIs(t, err, ErrNotFound)
+		})
+	})
+}
+
+func TestRedisStorage_DeviceCode(t *testing.T) {
+	t.Parallel()
+
+	makeDevice := func(deviceCode, userCode string) *DeviceRequest {
+		return &DeviceRequest{
+			DeviceCode: deviceCode,
+			UserCode:   userCode,
+			ClientID:   "test-client",
+			Scopes:     []string{"openid", "profile"},
+			Audience:   []string{"https://api.example.com"},
+			Status:     DeviceRequestStatusPending,
+			Interval:   5 * time.Second,
+			CreatedAt:  time.Now(),
+		}
+	}
+
+	t.Run("store then load by device_code and by user_code", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			device := makeDevice("device-1", "USER-1")
+			require.NoError(t, s.StoreDeviceRequest(ctx, device))
+
+			byDeviceCode, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-1")
+			require.NoError(t, err)
+			byUserCode, err := s.LoadDeviceRequestByUserCode(ctx, "USER-1")
+			require.NoError(t, err)
+
+			assert.Equal(t, byDeviceCode, byUserCode)
+			assert.Equal(t, device.ClientID, byDeviceCode.ClientID)
+			assert.Equal(t, device.Scopes, byDeviceCode.Scopes)
+			assert.Equal(t, device.Audience, byDeviceCode.Audience)
+			assert.Equal(t, device.Interval, byDeviceCode.Interval)
+		})
+	})
+
+	t.Run("duplicate device code returns ErrAlreadyExists", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-dup", "USER-A")))
+			err := s.StoreDeviceRequest(ctx, makeDevice("device-dup", "USER-B"))
+			require.ErrorIs(t, err, ErrAlreadyExists)
+		})
+	})
+
+	t.Run("duplicate user code returns ErrAlreadyExists", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-a", "USER-DUP")))
+			err := s.StoreDeviceRequest(ctx, makeDevice("device-b", "USER-DUP"))
+			require.ErrorIs(t, err, ErrAlreadyExists)
+		})
+	})
+
+	t.Run("load unknown device code returns ErrNotFound", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			_, err := s.LoadDeviceRequestByDeviceCode(ctx, "non-existent")
+			require.ErrorIs(t, err, ErrNotFound)
+		})
+	})
+
+	t.Run("load unknown user code returns ErrNotFound", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			_, err := s.LoadDeviceRequestByUserCode(ctx, "NON-EXISTENT")
+			require.ErrorIs(t, err, ErrNotFound)
+		})
+	})
+
+	t.Run("mark authorized then denied fails with ErrInvalidState", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-auth", "USER-AUTH")))
+
+			require.NoError(t, s.MarkDeviceRequestAuthorized(
+				ctx, "device-auth", "user-1", "Alice", "alice@example.com", "session-1"))
+
+			retrieved, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-auth")
+			require.NoError(t, err)
+			assert.Equal(t, DeviceRequestStatusAuthorized, retrieved.Status)
+			assert.Equal(t, "user-1", retrieved.ResolvedUserID)
+			assert.Equal(t, "Alice", retrieved.ResolvedUserName)
+			assert.Equal(t, "alice@example.com", retrieved.ResolvedUserEmail)
+			assert.Equal(t, "session-1", retrieved.SessionID)
+
+			err = s.MarkDeviceRequestAuthorized(ctx, "device-auth", "user-2", "Bob", "bob@example.com", "session-2")
+			require.ErrorIs(t, err, ErrInvalidState)
+
+			err = s.MarkDeviceRequestDenied(ctx, "device-auth")
+			require.ErrorIs(t, err, ErrInvalidState)
+		})
+	})
+
+	t.Run("mark denied then authorized fails with ErrInvalidState", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-deny", "USER-DENY")))
+
+			require.NoError(t, s.MarkDeviceRequestDenied(ctx, "device-deny"))
+
+			retrieved, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-deny")
+			require.NoError(t, err)
+			assert.Equal(t, DeviceRequestStatusDenied, retrieved.Status)
+
+			err = s.MarkDeviceRequestAuthorized(ctx, "device-deny", "user-1", "Alice", "alice@example.com", "session-1")
+			require.ErrorIs(t, err, ErrInvalidState)
+		})
+	})
+
+	t.Run("concurrent authorize and deny of the same device code: exactly one wins", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-auth-race", "USER-AUTH-RACE")))
+
+			const attempts = 5
+			var wg sync.WaitGroup
+			results := make([]error, attempts)
+			for i := range results {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					if idx%2 == 0 {
+						results[idx] = s.MarkDeviceRequestAuthorized(
+							ctx, "device-auth-race", "user-1", "Alice", "alice@example.com", "session-1")
+					} else {
+						results[idx] = s.MarkDeviceRequestDenied(ctx, "device-auth-race")
+					}
+				}(i)
+			}
+
+			done := make(chan struct{})
+			go func() { wg.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout waiting for concurrent authorize/deny to finish")
+			}
+
+			successes, conflicts := 0, 0
+			for _, err := range results {
+				switch {
+				case err == nil:
+					successes++
+				case errors.Is(err, ErrInvalidState):
+					conflicts++
+				}
+			}
+			assert.Equal(t, 1, successes, "exactly one of the concurrent transitions must win")
+			assert.Equal(t, attempts-1, conflicts)
+
+			retrieved, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-auth-race")
+			require.NoError(t, err)
+			assert.Contains(t, []DeviceRequestStatus{DeviceRequestStatusAuthorized, DeviceRequestStatusDenied}, retrieved.Status)
+		})
+	})
+
+	t.Run("update last polled at preserves sub-second precision", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-poll", "USER-POLL")))
+
+			polledAt := time.Now().Add(time.Second)
+			require.NoError(t, s.UpdateDeviceRequestLastPolledAt(ctx, "device-poll", polledAt))
+
+			retrieved, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-poll")
+			require.NoError(t, err)
+			assert.True(t, polledAt.Equal(retrieved.LastPolledAt),
+				"want %v, got %v -- Redis backend must not round LastPolledAt to whole seconds", polledAt, retrieved.LastPolledAt)
+		})
+	})
+
+	t.Run("delete removes both primary and secondary index", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-del", "USER-DEL")))
+			require.NoError(t, s.DeleteDeviceRequest(ctx, "device-del"))
+
+			_, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-del")
+			require.ErrorIs(t, err, ErrNotFound)
+
+			_, err = s.LoadDeviceRequestByUserCode(ctx, "USER-DEL")
+			require.ErrorIs(t, err, ErrNotFound, "must not dangle after the device_code row is gone")
+		})
+	})
+
+	t.Run("delete non-existent returns ErrNotFound", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			err := s.DeleteDeviceRequest(ctx, "non-existent")
+			require.ErrorIs(t, err, ErrNotFound)
+		})
+	})
+
+	t.Run("concurrent store with same user code: exactly one wins", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			var wg sync.WaitGroup
+			results := make([]error, 2)
+			for i := range results {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					results[idx] = s.StoreDeviceRequest(ctx, makeDevice(fmt.Sprintf("device-race-%d", idx), "USER-RACE"))
+				}(i)
+			}
+			wg.Wait()
+
+			successes, conflicts := 0, 0
+			for _, err := range results {
+				switch {
+				case err == nil:
+					successes++
+				case errors.Is(err, ErrAlreadyExists):
+					conflicts++
+				}
+			}
+			assert.Equal(t, 1, successes)
+			assert.Equal(t, 1, conflicts)
+		})
+	})
+
+	t.Run("concurrent delete of the same device code: exactly one succeeds", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+			require.NoError(t, s.StoreDeviceRequest(ctx, makeDevice("device-del-race", "USER-DEL-RACE")))
+
+			const attempts = 5
+			var wg sync.WaitGroup
+			results := make([]error, attempts)
+			for i := range results {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					results[idx] = s.DeleteDeviceRequest(ctx, "device-del-race")
+				}(i)
+			}
+
+			done := make(chan struct{})
+			go func() { wg.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout waiting for concurrent deletes to finish")
+			}
+
+			successes, notFound := 0, 0
+			for _, err := range results {
+				switch {
+				case err == nil:
+					successes++
+				case errors.Is(err, ErrNotFound):
+					notFound++
+				}
+			}
+			assert.Equal(t, 1, successes, "device_code must be redeemable exactly once")
+			assert.Equal(t, attempts-1, notFound)
+
+			_, err := s.LoadDeviceRequestByDeviceCode(ctx, "device-del-race")
+			require.ErrorIs(t, err, ErrNotFound)
+			_, err = s.LoadDeviceRequestByUserCode(ctx, "USER-DEL-RACE")
+			require.ErrorIs(t, err, ErrNotFound)
 		})
 	})
 }
@@ -3615,6 +3999,341 @@ func TestRedisStorage_DCRCredentials_LiveWinnerNotOverwritten(t *testing.T) {
 		got, err := s.GetDCRCredentials(ctx, key)
 		require.NoError(t, err)
 		assert.Equal(t, "live-client", got.ClientID, "the stored row must be unchanged")
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateReplacesExisting pins the core
+// UpdateDCRCredentialsIfPresent contract on the Redis backend: an existing row
+// is rewritten in place inside the WATCH/MULTI transaction, the returned value
+// reflects the rewrite, and a subsequent Get observes the new fields.
+func TestRedisStorage_DCRCredentials_UpdateReplacesExisting(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+		key := dcrFixtureKey()
+		_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-original",
+			ClientSecret:          "secret-original",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+		})
+		require.NoError(t, err)
+
+		updated := &DCRCredentials{
+			Key:                     key,
+			ClientID:                "client-original",
+			ClientSecret:            "secret-rotated",
+			TokenEndpointAuthMethod: "client_secret_basic",
+			AuthorizationEndpoint:   "https://idp.example.com/auth",
+			TokenEndpoint:           "https://idp.example.com/token",
+		}
+		got, err := s.UpdateDCRCredentialsIfPresent(ctx, updated)
+		require.NoError(t, err)
+		assert.Equal(t, *updated, *got, "the returned value must reflect the rewrite")
+
+		reread, err := s.GetDCRCredentials(ctx, key)
+		require.NoError(t, err)
+		assert.Equal(t, "secret-rotated", reread.ClientSecret, "the stored row must reflect the rewrite")
+		assert.Equal(t, "client_secret_basic", reread.TokenEndpointAuthMethod)
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateAbsentReturnsNotFound pins the
+// never-create contract: updating a key with no existing row returns a wrapped
+// ErrNotFound and writes nothing. Redis refuses the SET XX on a missing key and
+// replies nil, which go-redis surfaces as redis.Nil, so an update racing a
+// delete or TTL eviction fails loudly rather than silently re-creating the row.
+func TestRedisStorage_DCRCredentials_UpdateAbsentReturnsNotFound(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+		key := dcrFixtureKey()
+		_, err := s.UpdateDCRCredentialsIfPresent(ctx, &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-abc",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+		})
+		requireRedisNotFoundError(t, err)
+
+		// Nothing was created.
+		_, getErr := s.GetDCRCredentials(ctx, key)
+		requireRedisNotFoundError(t, getErr)
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateExpiredPresentRow pins the deliberate
+// asymmetry with StoreDCRCredentialsIfAbsent: presence is physical, not
+// liveness. A row whose ClientSecretExpiresAt has passed but whose Redis key
+// still exists is updatable. The seeded row's bounded pastExpiryDCRTTL would
+// self-evict almost immediately, so the TTL is forced long to keep the key
+// PRESENT while its ClientSecretExpiresAt is in the past — exercising the
+// expired-but-present branch rather than the absent one.
+func TestRedisStorage_DCRCredentials_UpdateExpiredPresentRow(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+		key := dcrFixtureKey()
+		past := time.Now().Add(-time.Hour).Truncate(time.Second)
+
+		_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-abc",
+			ClientSecret:          "secret-original",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+			ClientSecretExpiresAt: past,
+		})
+		require.NoError(t, err)
+		mr.SetTTL(redisDCRKey(s.keyPrefix, key), time.Hour)
+
+		got, err := s.UpdateDCRCredentialsIfPresent(ctx, &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-abc",
+			ClientSecret:          "secret-rotated",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+			ClientSecretExpiresAt: past,
+		})
+		require.NoError(t, err, "an expired-but-present row must be updatable")
+		assert.Equal(t, "secret-rotated", got.ClientSecret)
+
+		reread, err := s.GetDCRCredentials(ctx, key)
+		require.NoError(t, err)
+		assert.Equal(t, "secret-rotated", reread.ClientSecret)
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateTTL pins that a successful update
+// re-derives the row's Redis TTL from the incoming creds, identically to
+// StoreDCRCredentialsIfAbsent: an update can extend, clear, or shorten the TTL.
+func TestRedisStorage_DCRCredentials_UpdateTTL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("update clears TTL when new expiry is zero", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			key := dcrFixtureKey()
+			future := time.Now().Add(24 * time.Hour).Truncate(time.Second)
+			_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+				Key:                   key,
+				ClientID:              "client-abc",
+				AuthorizationEndpoint: "https://idp.example.com/auth",
+				TokenEndpoint:         "https://idp.example.com/token",
+				ClientSecretExpiresAt: future,
+			})
+			require.NoError(t, err)
+			require.Greater(t, mr.TTL(redisDCRKey(s.keyPrefix, key)), time.Duration(0))
+
+			_, err = s.UpdateDCRCredentialsIfPresent(ctx, &DCRCredentials{
+				Key:                   key,
+				ClientID:              "client-abc",
+				AuthorizationEndpoint: "https://idp.example.com/auth",
+				TokenEndpoint:         "https://idp.example.com/token",
+				// ClientSecretExpiresAt deliberately zero: the row becomes persistent.
+			})
+			require.NoError(t, err)
+			assert.Equal(t, time.Duration(0), mr.TTL(redisDCRKey(s.keyPrefix, key)),
+				"update with zero expiry must clear the row's TTL")
+		})
+	})
+
+	t.Run("update sets TTL when new expiry is in the future", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			key := dcrFixtureKey()
+			_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+				Key:                   key,
+				ClientID:              "client-abc",
+				AuthorizationEndpoint: "https://idp.example.com/auth",
+				TokenEndpoint:         "https://idp.example.com/token",
+				// Stored persistent (no expiry).
+			})
+			require.NoError(t, err)
+			require.Equal(t, time.Duration(0), mr.TTL(redisDCRKey(s.keyPrefix, key)))
+
+			future := time.Now().Add(12 * time.Hour).Truncate(time.Second)
+			_, err = s.UpdateDCRCredentialsIfPresent(ctx, &DCRCredentials{
+				Key:                   key,
+				ClientID:              "client-abc",
+				AuthorizationEndpoint: "https://idp.example.com/auth",
+				TokenEndpoint:         "https://idp.example.com/token",
+				ClientSecretExpiresAt: future,
+			})
+			require.NoError(t, err)
+			ttl := mr.TTL(redisDCRKey(s.keyPrefix, key))
+			assert.Greater(t, ttl, time.Duration(0), "update with future expiry must set a positive TTL")
+			assert.LessOrEqual(t, ttl, 12*time.Hour)
+		})
+	})
+
+	t.Run("update sets bounded pastExpiryDCRTTL when new expiry is in the past", func(t *testing.T) {
+		withRedisStorage(t, func(ctx context.Context, s *RedisStorage, mr *miniredis.Miniredis) {
+			key := dcrFixtureKey()
+			_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+				Key:                   key,
+				ClientID:              "client-abc",
+				AuthorizationEndpoint: "https://idp.example.com/auth",
+				TokenEndpoint:         "https://idp.example.com/token",
+				// Stored persistent (no expiry).
+			})
+			require.NoError(t, err)
+
+			// Updating with an already-past expiry must derive the bounded
+			// pastExpiryDCRTTL (not TTL=0, which would persist forever, and not
+			// a negative time.Until value), mirroring the Store-side contract.
+			past := time.Now().Add(-time.Hour).Truncate(time.Second)
+			got, err := s.UpdateDCRCredentialsIfPresent(ctx, &DCRCredentials{
+				Key:                   key,
+				ClientID:              "client-abc",
+				AuthorizationEndpoint: "https://idp.example.com/auth",
+				TokenEndpoint:         "https://idp.example.com/token",
+				ClientSecretExpiresAt: past,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, past.Unix(), got.ClientSecretExpiresAt.Unix())
+			assert.Equal(t, pastExpiryDCRTTL, mr.TTL(redisDCRKey(s.keyPrefix, key)),
+				"past-expiry update must use the bounded pastExpiryDCRTTL, not TTL=0")
+		})
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateConnectionFailure exercises the generic
+// (non-Nil) error branch of UpdateDCRCredentialsIfPresent: a connection failure
+// mid-call must surface as a wrapped error, never as a spurious ErrNotFound or a
+// silent success. Mirrors TestRedisStorage_Health_ConnectionFailure by closing
+// miniredis before the call. (This branch is likewise untested for the sibling
+// Store path; this closes the caller-visible gap for the update path.)
+func TestRedisStorage_DCRCredentials_UpdateConnectionFailure(t *testing.T) {
+	t.Parallel()
+
+	mr := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	s := NewRedisStorageWithClient(client, "test:auth:")
+
+	// Close the server so the SET round-trip fails with a connection error
+	// rather than redis.Nil.
+	mr.Close()
+
+	_, err := s.UpdateDCRCredentialsIfPresent(context.Background(), &DCRCredentials{
+		Key:                   dcrFixtureKey(),
+		ClientID:              "client-abc",
+		AuthorizationEndpoint: "https://idp.example.com/auth",
+		TokenEndpoint:         "https://idp.example.com/token",
+	})
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrNotFound,
+		"a connection failure must surface as a generic error, not a spurious not-found")
+}
+
+// TestRedisStorage_DCRCredentials_UpdateInvalidInputRejected pins that Update
+// runs the same validateDCRCredentialsForStore gate as Store. The full
+// per-field matrix is covered by
+// TestRedisStorage_DCRCredentials_StoreInvalidInputRejected against the shared
+// function; this only confirms Update is wired to it.
+func TestRedisStorage_DCRCredentials_UpdateInvalidInputRejected(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+		_, err := s.UpdateDCRCredentialsIfPresent(ctx, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, fosite.ErrInvalidRequest)
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateCopyIsolatesCaller pins the
+// defensive-copy-on-input contract for the Redis backend, mirroring the memory
+// backend's equivalent: mutating the creds after a successful update must not
+// reach the persisted row (the input is serialised before any write).
+func TestRedisStorage_DCRCredentials_UpdateCopyIsolatesCaller(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+		key := dcrFixtureKey()
+		_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-abc",
+			ClientSecret:          "secret-original",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+		})
+		require.NoError(t, err)
+
+		input := &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-abc",
+			ClientSecret:          "secret-rotated",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+		}
+		_, err = s.UpdateDCRCredentialsIfPresent(ctx, input)
+		require.NoError(t, err)
+
+		input.ClientSecret = "mutated-after-update"
+		got, err := s.GetDCRCredentials(ctx, key)
+		require.NoError(t, err)
+		assert.Equal(t, "secret-rotated", got.ClientSecret,
+			"caller mutation after Update must not reach persisted state")
+	})
+}
+
+// TestRedisStorage_DCRCredentials_UpdateConcurrent pins the atomicity of the
+// Update path under genuine concurrency. Unlike StoreDCRCredentialsIfAbsent —
+// where only the first claimant writes and the losers take the read-only
+// "return existing winner" branch — every UpdateDCRCredentialsIfPresent caller
+// writes, so N concurrent updaters all target the same key.
+//
+// Because that write is a single SET XX evaluated atomically server-side, there
+// is no read-check-write window to lose and no retry to exhaust. The contract
+// under contention is correspondingly strict: every update against a present
+// row succeeds, and the store converges on exactly one of the racing
+// candidates — never a torn row, an absent row, or a spurious ErrNotFound.
+func TestRedisStorage_DCRCredentials_UpdateConcurrent(t *testing.T) {
+	withRedisStorage(t, func(ctx context.Context, s *RedisStorage, _ *miniredis.Miniredis) {
+		const goroutines = 6
+		key := dcrFixtureKey()
+
+		_, err := s.StoreDCRCredentialsIfAbsent(ctx, &DCRCredentials{
+			Key:                   key,
+			ClientID:              "client-abc",
+			ClientSecret:          "secret-seed",
+			AuthorizationEndpoint: "https://idp.example.com/auth",
+			TokenEndpoint:         "https://idp.example.com/token",
+		})
+		require.NoError(t, err)
+
+		candidates := make(map[string]struct{}, goroutines)
+		for g := 0; g < goroutines; g++ {
+			candidates[fmt.Sprintf("secret-%d", g)] = struct{}{}
+		}
+
+		start := make(chan struct{})
+		errs := make([]error, goroutines)
+		var wg sync.WaitGroup
+		wg.Add(goroutines)
+		for g := 0; g < goroutines; g++ {
+			gid := g
+			go func() {
+				defer wg.Done()
+				<-start
+				_, errs[gid] = s.UpdateDCRCredentialsIfPresent(ctx, &DCRCredentials{
+					Key:                   key,
+					ClientID:              "client-abc",
+					ClientSecret:          fmt.Sprintf("secret-%d", gid),
+					AuthorizationEndpoint: "https://idp.example.com/auth",
+					TokenEndpoint:         "https://idp.example.com/token",
+				})
+			}()
+		}
+		close(start)
+
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("timeout waiting for concurrent update goroutines")
+		}
+
+		for gid, e := range errs {
+			require.NoErrorf(t, e,
+				"every concurrent update against a present row must succeed (goroutine %d)", gid)
+		}
+
+		got, err := s.GetDCRCredentials(ctx, key)
+		require.NoError(t, err, "the row must remain present after concurrent updates")
+		_, isCandidate := candidates[got.ClientSecret]
+		assert.True(t, isCandidate,
+			"the stored row must converge on one racing candidate, got %q", got.ClientSecret)
 	})
 }
 

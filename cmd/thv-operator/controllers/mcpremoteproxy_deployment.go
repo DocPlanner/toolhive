@@ -330,11 +330,29 @@ func (r *MCPRemoteProxyReconciler) buildEnvVarsForProxy(
 
 // buildRedisCredentialEnvVarsForRemoteProxy returns the THV_SESSION_REDIS_USERNAME
 // and THV_SESSION_REDIS_PASSWORD env vars sourced from spec.sessionStorage.usernameRef
-// and spec.sessionStorage.passwordRef when sessionStorage uses the redis provider;
-// returns nil otherwise. Mirrors MCPServer's buildSessionRedisCredentialEnvVars.
+// and spec.sessionStorage.passwordRef when sessionStorage uses the redis provider.
+// When spec.sessionStorage is unset and TOOLHIVE_DEFAULT_REDIS_SECRET_NAME is set,
+// the password comes from the global default Redis secret (upstream behaviour).
+// Returns nil otherwise. Mirrors MCPServer's buildSessionRedisCredentialEnvVars.
 func buildRedisCredentialEnvVarsForRemoteProxy(proxy *mcpv1beta1.MCPRemoteProxy) []corev1.EnvVar {
-	if proxy.Spec.SessionStorage == nil ||
-		proxy.Spec.SessionStorage.Provider != mcpv1beta1.SessionStorageProviderRedis {
+	if proxy.Spec.SessionStorage == nil {
+		def := ctrlutil.ReadDefaultRedisConfig()
+		if def == nil || def.SecretName == "" {
+			return nil
+		}
+		return []corev1.EnvVar{{
+			Name: session.RedisPasswordEnvVar,
+			ValueFrom: &corev1.EnvVarSource{
+				SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: def.SecretName},
+					Key:                  def.SecretKey,
+				},
+			},
+		}}
+	}
+	// spec.sessionStorage was set explicitly: never fall through to the
+	// global default, whatever the provider.
+	if proxy.Spec.SessionStorage.Provider != mcpv1beta1.SessionStorageProviderRedis {
 		return nil
 	}
 	var env []corev1.EnvVar

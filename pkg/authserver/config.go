@@ -169,6 +169,16 @@ type RunConfig struct {
 	//nolint:lll // field tags require full JSON+YAML names
 	AllowPrivateKeyJWTRegistration bool `json:"allow_private_key_jwt_registration,omitempty" yaml:"allow_private_key_jwt_registration,omitempty"`
 
+	// DeviceFlowEnabled enables the RFC 8628 OAuth 2.0 Device Authorization
+	// Grant: POST /oauth/device_authorization is mounted and
+	// urn:ietf:params:oauth:grant-type:device_code is registered at the
+	// token endpoint and advertised in discovery. The minimum polling
+	// interval (RFC 8628 Section 3.5) is fixed at
+	// oauthserver.DefaultDeviceCodeInterval; this is a deliberate
+	// simplification to keep this config surface minimal — a future
+	// increment may add an override.
+	DeviceFlowEnabled bool `json:"device_flow_enabled,omitempty" yaml:"device_flow_enabled,omitempty"`
+
 	// ForceConfidentialRedirectURIs lists redirect URIs that must be registered
 	// as confidential clients regardless of the token_endpoint_auth_method the
 	// DCR request declares. A registration whose redirect_uris contains an
@@ -638,7 +648,12 @@ type OIDCUpstreamRunConfig struct {
 	ClientSecretEnvVar string `json:"client_secret_env_var,omitempty" yaml:"client_secret_env_var,omitempty"`
 
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
-	// When not specified, defaults to `{issuer}/oauth/callback`.
+	// For a DCR upstream (dcr_config set) an empty value is resolved to
+	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
+	// specify it. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// bound to the browser that started the login by a host-only cookie, so a
+	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI string `json:"redirect_uri,omitempty" yaml:"redirect_uri,omitempty"`
 
 	// Scopes are the OAuth scopes to request from the upstream IDP.
@@ -657,6 +672,12 @@ type OIDCUpstreamRunConfig struct {
 	// Google's access_type=offline.
 	//nolint:lll // field tags require full JSON+YAML names
 	AdditionalAuthorizationParams map[string]string `json:"additional_authorization_params,omitempty" yaml:"additional_authorization_params,omitempty"`
+
+	// AdditionalTokenParams are extra form-body parameters to include in
+	// token requests (authorization code exchange and refresh). Useful for
+	// providers that enforce RFC 8707 resource indicators on token requests.
+	//nolint:lll // field tags require full JSON+YAML names
+	AdditionalTokenParams map[string]string `json:"additional_token_params,omitempty" yaml:"additional_token_params,omitempty"`
 
 	// SubjectClaim names the validated ID-token claim to use as the upstream
 	// subject. Defaults to "sub" when empty. Set for IdPs where "sub" isn't
@@ -718,7 +739,12 @@ type OAuth2UpstreamRunConfig struct {
 	TokenEndpointAuthMethod string `json:"token_endpoint_auth_method,omitempty" yaml:"token_endpoint_auth_method,omitempty"`
 
 	// RedirectURI is the callback URL where the upstream IDP will redirect after authentication.
-	// When not specified, defaults to `{issuer}/oauth/callback`.
+	// For a DCR upstream (dcr_config set) an empty value is resolved to
+	// `{issuer}/oauth/callback`; a pre-provisioned client (client_id set) must
+	// specify it. Its hostname must match the browser-facing authorize URL
+	// (issuer, or authorization_endpoint_base_url when set): /oauth/callback is
+	// bound to the browser that started the login by a host-only cookie, so a
+	// different host rejects every browser login (Config.Validate warns).
 	RedirectURI string `json:"redirect_uri,omitempty" yaml:"redirect_uri,omitempty"`
 
 	// Scopes are the OAuth scopes to request from the upstream IDP.
@@ -750,6 +776,12 @@ type OAuth2UpstreamRunConfig struct {
 	// Google's access_type=offline.
 	//nolint:lll // field tags require full JSON+YAML names
 	AdditionalAuthorizationParams map[string]string `json:"additional_authorization_params,omitempty" yaml:"additional_authorization_params,omitempty"`
+
+	// AdditionalTokenParams are extra form-body parameters to include in
+	// token requests (authorization code exchange and refresh). Useful for
+	// providers that enforce RFC 8707 resource indicators on token requests.
+	//nolint:lll // field tags require full JSON+YAML names
+	AdditionalTokenParams map[string]string `json:"additional_token_params,omitempty" yaml:"additional_token_params,omitempty"`
 
 	// DCRConfig enables RFC 7591 Dynamic Client Registration against the
 	// upstream authorization server. When set, the client credentials are
@@ -1115,6 +1147,20 @@ type Config struct {
 	// private_key_jwt authentication. See RunConfig for the full semantics.
 	AllowPrivateKeyJWTRegistration bool
 
+	// DeviceFlowEnabled enables the RFC 8628 device authorization grant. See
+	// RunConfig.DeviceFlowEnabled for the full semantics.
+	DeviceFlowEnabled bool
+
+	// DeviceCodeInterval is the minimum time a device-flow client must wait
+	// between polls of the token endpoint. If zero, defaults to
+	// oauthserver.DefaultDeviceCodeInterval.
+	//
+	// Not yet exposed via RunConfig or set by embeddedauthserver.go's Config
+	// construction -- only DeviceFlowEnabled is wired through today, so this
+	// field is currently reachable only from tests that construct Config
+	// directly. A future increment may add a RunConfig override.
+	DeviceCodeInterval time.Duration
+
 	// ForceConfidentialRedirectURIs lists redirect URIs that are always
 	// registered as confidential clients, even when the DCR request declares
 	// "none". See the identically named field on RunConfig for the full
@@ -1194,6 +1240,7 @@ func (c *Config) Validate() error {
 	if err := c.validateUpstreams(); err != nil {
 		return err
 	}
+	c.warnOnAuthorizeCallbackHostMismatch()
 
 	if err := c.validateUpstreamFilter(); err != nil {
 		return err
@@ -1578,6 +1625,74 @@ func (c *Config) validateUpstreams() error {
 	}
 
 	return validateZeroUpstreamMode(len(c.Upstreams), len(c.DelegateClients), c.TrustedIssuers)
+}
+
+// warnOnAuthorizeCallbackHostMismatch logs a WARN for every upstream whose
+// redirect_uri the browser-binding cookie cannot reach from the browser-facing
+// authorize URL (AuthorizationEndpointBaseURL, else Issuer). /oauth/callback
+// only completes a login for the browser that started it at /oauth/authorize
+// or /oauth/device, and that binding is a host-only cookie that is Secure when
+// the authorize URL is https (see handlers/browser_binding.go). It therefore
+// never reaches a callback on another hostname, nor a plain-http callback on a
+// non-loopback host when the cookie is Secure, and every browser login through
+// that upstream is rejected at the callback. Ports are ignored, as cookies
+// ignore them, and browsers do send Secure cookies to http://localhost.
+//
+// This is a WARN rather than a validation error: the auth server shares a
+// process with the MCP proxy, and refusing to start would also take down token
+// refresh and token exchange over a misconfiguration that only affects
+// interactive login.
+func (c *Config) warnOnAuthorizeCallbackHostMismatch() {
+	authorizeBase := c.AuthorizationEndpointBaseURL
+	if authorizeBase == "" {
+		authorizeBase = c.Issuer
+	}
+	authorizeURL, err := url.Parse(authorizeBase)
+	if err != nil {
+		// Already rejected by validateIssuerURL above.
+		return
+	}
+	for i := range c.Upstreams {
+		up := &c.Upstreams[i]
+		callbackURL, err := url.Parse(up.redirectURI())
+		if err != nil || callbackURL.Hostname() == "" {
+			// validateUpstreamType has already rejected an unusable redirect_uri.
+			continue
+		}
+		authorizeHost, callbackHost := authorizeURL.Hostname(), callbackURL.Hostname()
+		switch {
+		case !strings.EqualFold(authorizeHost, callbackHost):
+			slog.Warn("upstream redirect_uri host differs from the browser-facing authorize host; "+
+				"/oauth/callback binds each login to the browser that started it with a host-only cookie, "+
+				"so browser logins through this upstream will be rejected until the two hosts match",
+				"upstream", up.Name,
+				"authorize_host", authorizeHost,
+				"callback_host", callbackHost,
+			)
+		case strings.EqualFold(authorizeURL.Scheme, "https") &&
+			strings.EqualFold(callbackURL.Scheme, "http") &&
+			!networking.IsLocalhost(callbackHost):
+			slog.Warn("upstream redirect_uri is plain http while the browser-facing authorize URL is https; "+
+				"the browser-binding cookie is Secure and browsers will not send it to the callback, "+
+				"so browser logins through this upstream will be rejected until the callback uses https",
+				"upstream", up.Name,
+				"authorize_url", authorizeBase,
+				"callback_url", up.redirectURI(),
+			)
+		}
+	}
+}
+
+// redirectURI returns the upstream's configured callback URL for either
+// provider type, or "" when no provider config is set.
+func (u *UpstreamConfig) redirectURI() string {
+	switch {
+	case u.OAuth2Config != nil:
+		return u.OAuth2Config.RedirectURI
+	case u.OIDCConfig != nil:
+		return u.OIDCConfig.RedirectURI
+	}
+	return ""
 }
 
 // validateUpstreamFilter rejects an UpstreamFilter configured with fewer than

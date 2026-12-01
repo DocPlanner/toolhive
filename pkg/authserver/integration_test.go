@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -118,6 +119,12 @@ type testServerOptions struct {
 	// allowPrivateKeyJWTRegistration, when true, enables DCR registration of
 	// clients authenticating with inline private_key_jwt credentials.
 	allowPrivateKeyJWTRegistration bool
+	// deviceFlowEnabled, when true, sets Config.DeviceFlowEnabled so
+	// /oauth/device_authorization is mounted and the device_code grant is
+	// registered at the token endpoint.
+	deviceFlowEnabled bool
+	// deviceCodeInterval, when non-zero, sets Config.DeviceCodeInterval.
+	deviceCodeInterval time.Duration
 }
 
 // testServerOption is a functional option for test server setup.
@@ -183,6 +190,23 @@ func withTrustedIssuers(issuers []tokenexchange.TrustedIssuer) testServerOption 
 func withForceConfidentialRedirectURIs(uris ...string) testServerOption {
 	return func(opts *testServerOptions) {
 		opts.forceConfidentialRedirectURIs = uris
+	}
+}
+
+// withDeviceFlowEnabled sets Config.DeviceFlowEnabled, enabling the RFC 8628
+// device authorization grant.
+func withDeviceFlowEnabled() testServerOption {
+	return func(opts *testServerOptions) {
+		opts.deviceFlowEnabled = true
+	}
+}
+
+// withDeviceCodeInterval sets Config.DeviceCodeInterval, overriding the
+// default minimum poll interval so tests can poll the token endpoint
+// repeatedly without tripping slow_down.
+func withDeviceCodeInterval(d time.Duration) testServerOption {
+	return func(opts *testServerOptions) {
+		opts.deviceCodeInterval = d
 	}
 }
 
@@ -327,6 +351,8 @@ func setupTestServer(t *testing.T, opts ...testServerOption) *testServer {
 		AllowConfidentialClientRegistration: options.allowConfidentialClientRegistration,
 		AllowPrivateKeyJWTRegistration:      options.allowPrivateKeyJWTRegistration,
 		ForceConfidentialRedirectURIs:       options.forceConfidentialRedirectURIs,
+		DeviceFlowEnabled:                   options.deviceFlowEnabled,
+		DeviceCodeInterval:                  options.deviceCodeInterval,
 		// The test server's issuer is a plain-HTTP loopback URL (genuinely
 		// local: an in-process httptest server), so opt in to the same
 		// combination withAllowConfidentialClientRegistration would otherwise
@@ -2141,6 +2167,24 @@ func noRedirectClient() *http.Client {
 	}
 }
 
+// getWithCookies issues a GET carrying cookies. The auth server binds each
+// /oauth/callback to the browser that started the flow with a cookie set on
+// the redirect to the upstream, so a test that walks the flow by hand must
+// carry that cookie itself. Cookies are attached verbatim rather than through
+// a cookie jar so an https-issuer Secure cookie still travels over the plain
+// http test server.
+func getWithCookies(t *testing.T, client *http.Client, rawURL string, cookies []*http.Cookie) *http.Response {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	require.NoError(t, err)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	return resp
+}
+
 // authorizationParams contains parameters for initiating an authorization request.
 type authorizationParams struct {
 	ClientID     string
@@ -2182,6 +2226,7 @@ func completeAuthorizationFlow(
 	require.Equal(t, http.StatusFound, resp.StatusCode, "expected redirect to mockoidc")
 	mockOIDCLocation, err := resp.Location()
 	require.NoError(t, err)
+	bindingCookies := resp.Cookies()
 	resp.Body.Close()
 
 	// Step 2: Follow redirect to mockoidc authorization endpoint
@@ -2199,9 +2244,9 @@ func completeAuthorizationFlow(
 	callbackLocation.Scheme = parsedServerURL.Scheme
 	callbackLocation.Host = parsedServerURL.Host
 
-	// Step 4: Call our callback endpoint with the rewritten URL
-	resp, err = client.Get(callbackLocation.String())
-	require.NoError(t, err)
+	// Step 4: Call our callback endpoint with the rewritten URL, as the browser
+	// that started the flow (carrying the binding cookie from step 1).
+	resp = getWithCookies(t, client, callbackLocation.String(), bindingCookies)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode, "expected redirect to client")
 	clientLocation, err := resp.Location()
 	require.NoError(t, err)
@@ -3740,6 +3785,7 @@ func runFirstLeg(t *testing.T, serverURL, challenge, clientState string) *http.R
 	require.Equal(t, http.StatusFound, resp.StatusCode)
 	firstUpstreamLocation, err := resp.Location()
 	require.NoError(t, err)
+	bindingCookies := resp.Cookies()
 	resp.Body.Close()
 
 	resp, err = client.Get(firstUpstreamLocation.String())
@@ -3751,9 +3797,7 @@ func runFirstLeg(t *testing.T, serverURL, challenge, clientState string) *http.R
 	firstCallback.Scheme = parsedServerURL.Scheme
 	firstCallback.Host = parsedServerURL.Host
 
-	resp, err = client.Get(firstCallback.String())
-	require.NoError(t, err)
-	return resp
+	return getWithCookies(t, client, firstCallback.String(), bindingCookies)
 }
 
 func runChainFlow(
@@ -3773,6 +3817,8 @@ func runChainFlow(
 		"expected redirect to second upstream, not 303 to client")
 	secondUpstreamLocation, err := resp.Location()
 	require.NoError(t, err)
+	// The leg-1 callback mints a fresh binding cookie for the leg-2 state.
+	legTwoCookies := resp.Cookies()
 	resp.Body.Close()
 
 	// Leg 2: second upstream -> callback -> client
@@ -3786,8 +3832,7 @@ func runChainFlow(
 	secondCallback.Scheme = parsedServerURL.Scheme
 	secondCallback.Host = parsedServerURL.Host
 
-	resp, err = client.Get(secondCallback.String())
-	require.NoError(t, err)
+	resp = getWithCookies(t, client, secondCallback.String(), legTwoCookies)
 	require.Equal(t, http.StatusSeeOther, resp.StatusCode,
 		"expected 303 to client after both upstreams satisfied")
 	clientLocation, err := resp.Location()
@@ -5077,6 +5122,7 @@ func TestIntegration_ConfidentialClientDCR_PKCEEnforced(t *testing.T) {
 	require.NoError(t, err)
 	_, _ = io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
+	bindingCookies := resp.Cookies()
 
 	// The authorize endpoint accepts the request and redirects to the upstream
 	// IDP: fosite deliberately validates code_verifier at the token endpoint,
@@ -5101,8 +5147,7 @@ func TestIntegration_ConfidentialClientDCR_PKCEEnforced(t *testing.T) {
 	callbackLocation.Scheme = parsedServerURL.Scheme
 	callbackLocation.Host = parsedServerURL.Host
 
-	resp, err = client.Get(callbackLocation.String())
-	require.NoError(t, err)
+	resp = getWithCookies(t, client, callbackLocation.String(), bindingCookies)
 	defer resp.Body.Close()
 
 	// The PKCE failure IS enforced at code issuance — the error log above shows
@@ -5456,4 +5501,205 @@ func TestNoUpstreamSessionClaimKeysMatch(t *testing.T) {
 
 	assert.Equal(t, session.NoUpstreamSessionClaimKey, upstreamtoken.NoUpstreamSessionClaimKey,
 		"the issuing and consuming spellings of the no-upstream-session claim must stay identical")
+}
+
+const testDeviceFlowClientID = "device-flow-client"
+
+// deviceFlowClient returns the public client this file's device-flow tests
+// register: device_code plus refresh_token, matching the CLI/native-app
+// shape RFC 8628 targets.
+func deviceFlowClient() *fosite.DefaultClient {
+	return &fosite.DefaultClient{
+		ID:         testDeviceFlowClientID,
+		GrantTypes: []string{oauthproto.GrantTypeDeviceCode, oauthproto.GrantTypeRefreshToken},
+		Scopes:     []string{"openid"},
+		Audience:   []string{testAudience},
+		Public:     true,
+	}
+}
+
+// postDeviceAuthorization POSTs form-encoded params to
+// /oauth/device_authorization and parses the JSON response.
+func postDeviceAuthorization(t *testing.T, serverURL string, params url.Values) (*http.Response, map[string]any) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodPost, serverURL+"/oauth/device_authorization", strings.NewReader(params.Encode()))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { resp.Body.Close() })
+
+	var body map[string]any
+	if resp.StatusCode != http.StatusNotFound {
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+	}
+	return resp, body
+}
+
+// TestIntegration_DeviceAuthorizationEndpoint_Disabled asserts that
+// /oauth/device_authorization is not mounted at all when Config.DeviceFlowEnabled
+// is false — the enable/disable gate lives entirely in route registration.
+func TestIntegration_DeviceAuthorizationEndpoint_Disabled(t *testing.T) {
+	t.Parallel()
+
+	ts := setupTestServer(t, withExtraClient(deviceFlowClient()))
+
+	resp, _ := postDeviceAuthorization(t, ts.Server.URL, url.Values{"client_id": {testDeviceFlowClientID}})
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+// deviceConfirmTokenPattern extracts the hidden confirm_token field from the
+// verification page's HTML confirmation page (see
+// pkg/authserver/server/handlers/device_verification.go's confirmPageTemplate).
+var deviceConfirmTokenPattern = regexp.MustCompile(`name="confirm_token" value="([^"]+)"`)
+
+// deviceFormTokenPattern extracts the verification form's hidden anti-forgery
+// token (see device_verification_render.go's verifyPageTemplate).
+var deviceFormTokenPattern = regexp.MustCompile(`name="form_token" value="([^"]+)"`)
+
+// completeDeviceVerification drives the device flow's human-facing
+// verification page end to end through a real mock upstream IDP: submit
+// user_code, follow the upstream login redirect, land back on the shared
+// /oauth/callback endpoint (see CallbackHandler's dispatch between the
+// OAuth-client and device-flow pending records), and approve the resulting
+// confirmation page. Mirrors completeAuthorizationFlow's redirect-stepping
+// approach for the same reason: mockoidc redirects to a literal "localhost"
+// host that must be rewritten to the actual (random-port) test server.
+func completeDeviceVerification(t *testing.T, serverURL, userCode string) {
+	t.Helper()
+	client := noRedirectClient()
+
+	// Step 0: load the verification form to obtain its anti-forgery cookie and
+	// token, as a browser would before submitting.
+	formResp, err := client.Get(serverURL + "/oauth/device")
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, formResp.StatusCode)
+	formBody, err := io.ReadAll(formResp.Body)
+	require.NoError(t, err)
+	formCookies := formResp.Cookies()
+	formResp.Body.Close()
+	tokenMatch := deviceFormTokenPattern.FindSubmatch(formBody)
+	require.Len(t, tokenMatch, 2, "form_token not found in body: %s", formBody)
+
+	// Step 1: submit the user_code to the verification page.
+	submitReq, err := http.NewRequest(http.MethodPost, serverURL+"/oauth/device",
+		strings.NewReader(url.Values{"user_code": {userCode}, "form_token": {string(tokenMatch[1])}}.Encode()))
+	require.NoError(t, err)
+	submitReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range formCookies {
+		submitReq.AddCookie(c)
+	}
+	submitResp, err := client.Do(submitReq)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, submitResp.StatusCode, "expected redirect to mockoidc")
+	mockOIDCLocation, err := submitResp.Location()
+	require.NoError(t, err)
+	bindingCookies := submitResp.Cookies()
+	submitResp.Body.Close()
+
+	// Step 2: follow the redirect to mockoidc's authorization endpoint.
+	resp, err := client.Get(mockOIDCLocation.String())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusFound, resp.StatusCode, "expected redirect from mockoidc to callback")
+	callbackLocation, err := resp.Location()
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	// Step 3: rewrite the callback URL to use the actual test server (mockoidc
+	// redirects to http://localhost/oauth/callback per its static config).
+	parsedServerURL, err := url.Parse(serverURL)
+	require.NoError(t, err)
+	callbackLocation.Scheme = parsedServerURL.Scheme
+	callbackLocation.Host = parsedServerURL.Host
+
+	// Step 4: hit /oauth/callback as the browser that submitted the user_code
+	// (carrying the binding cookie from step 1). Unlike the OAuth-client flow,
+	// this renders the confirmation page directly (200), not a further redirect.
+	resp = getWithCookies(t, client, callbackLocation.String(), bindingCookies)
+	require.Equal(t, http.StatusOK, resp.StatusCode, "expected the device confirmation page")
+	confirmBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	resp.Body.Close()
+
+	matches := deviceConfirmTokenPattern.FindSubmatch(confirmBody)
+	require.Len(t, matches, 2, "confirm_token not found in body: %s", confirmBody)
+	confirmToken := string(matches[1])
+
+	// Step 5: approve.
+	confirmResp, err := client.PostForm(serverURL+"/oauth/device/confirm",
+		url.Values{"confirm_token": {confirmToken}, "action": {"approve"}})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, confirmResp.StatusCode)
+	confirmRespBody, err := io.ReadAll(confirmResp.Body)
+	require.NoError(t, err)
+	confirmResp.Body.Close()
+	require.Contains(t, string(confirmRespBody), "Device authorized")
+}
+
+// TestIntegration_DeviceFlow_FullHappyPath drives RFC 8628 end to end: POST
+// /oauth/device_authorization, complete the human-facing verification page
+// through a real mock upstream IDP (completeDeviceVerification), poll
+// /oauth/token before authorization (authorization_pending), poll it after
+// (200 with both access_token and refresh_token), and confirm the device_code
+// is single-use (a second redemption returns invalid_grant).
+func TestIntegration_DeviceFlow_FullHappyPath(t *testing.T) {
+	t.Parallel()
+
+	m := startMockOIDC(t)
+	ts := setupTestServerWithMockOIDC(t, m, withExtraClient(deviceFlowClient()), withDeviceFlowEnabled(),
+		withDeviceCodeInterval(time.Millisecond))
+
+	resp, body := postDeviceAuthorization(t, ts.Server.URL, url.Values{
+		"client_id": {testDeviceFlowClientID},
+		"scope":     {"openid"},
+	})
+	require.Equal(t, http.StatusOK, resp.StatusCode, "body: %v", body)
+
+	deviceCode, ok := body["device_code"].(string)
+	require.True(t, ok, "device_code should be a string")
+	require.NotEmpty(t, deviceCode)
+	userCode, ok := body["user_code"].(string)
+	require.True(t, ok, "user_code should be a string")
+	require.NotEmpty(t, userCode)
+	require.NotEmpty(t, body["verification_uri"])
+	require.Contains(t, body["verification_uri_complete"], userCode)
+	require.Positive(t, body["expires_in"])
+
+	tokenParams := url.Values{
+		"grant_type":  {oauthproto.GrantTypeDeviceCode},
+		"device_code": {deviceCode},
+		"client_id":   {testDeviceFlowClientID},
+	}
+
+	// Polling before authorization: authorization_pending.
+	pendingResp := makeTokenRequest(t, ts.Server.URL, tokenParams)
+	pendingBody := parseTokenResponse(t, pendingResp)
+	pendingResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, pendingResp.StatusCode)
+	assert.Equal(t, "authorization_pending", pendingBody["error"])
+
+	// Complete the real verification page flow through the mock upstream IDP.
+	// A short sleep guarantees the next poll clears the configured
+	// (deliberately tiny) MinInterval so the test exercises the "after
+	// authorization" success path rather than racing slow_down.
+	completeDeviceVerification(t, ts.Server.URL, userCode)
+	time.Sleep(20 * time.Millisecond)
+
+	// Polling after authorization: 200 with both tokens.
+	okResp := makeTokenRequest(t, ts.Server.URL, tokenParams)
+	okBody := parseTokenResponse(t, okResp)
+	okResp.Body.Close()
+	require.Equal(t, http.StatusOK, okResp.StatusCode, "body: %v", okBody)
+	assert.NotEmpty(t, okBody["access_token"])
+	assert.NotEmpty(t, okBody["refresh_token"])
+
+	// Single-use: redeeming the same device_code again fails.
+	replayResp := makeTokenRequest(t, ts.Server.URL, tokenParams)
+	replayBody := parseTokenResponse(t, replayResp)
+	replayResp.Body.Close()
+	assert.Equal(t, http.StatusBadRequest, replayResp.StatusCode)
+	assert.Equal(t, "invalid_grant", replayBody["error"])
 }
