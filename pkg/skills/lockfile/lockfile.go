@@ -24,13 +24,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/stacklok/toolhive/pkg/fileutils"
 	"github.com/stacklok/toolhive/pkg/skills"
+	"github.com/stacklok/toolhive/pkg/yamlutil"
 )
 
 // FileName is the name of the project-level lock file, written to the
@@ -41,6 +43,10 @@ const FileName = "toolhive.lock.yaml"
 // lock file with a different version is a hard error, never a silent partial
 // parse.
 const CurrentVersion = 1
+
+// ErrEntryChanged reports that a conditional lock-entry update no longer
+// matches the entry it was planned against.
+var ErrEntryChanged = errors.New("lockfile: entry changed")
 
 // Entry represents a single pinned skill or plugin installation in the lock file.
 type Entry struct {
@@ -225,7 +231,7 @@ func Load(root Root) (*Lockfile, error) {
 	}
 
 	var lf Lockfile
-	if err := yaml.Unmarshal(data, &lf); err != nil {
+	if err := yamlutil.Unmarshal(data, &lf); err != nil {
 		return nil, fmt.Errorf("parsing lock file: %w", err)
 	}
 	if lf.Version == 0 {
@@ -362,6 +368,42 @@ func (l *Lockfile) Save(root Root) error {
 func UpsertEntry(root Root, entry Entry) error {
 	return Update(root, func(lf *Lockfile) error {
 		lf.Upsert(entry)
+		return nil
+	})
+}
+
+// CompareAndSwapEntry replaces expected with replacement only when the
+// complete current skills: entry still equals expected. The comparison and
+// replacement run under Update's advisory file lock, so a mutation made by a
+// non-participating process between planning and persistence cannot be
+// overwritten by a stale plan.
+func CompareAndSwapEntry(root Root, expected, replacement Entry) error {
+	if expected.Name == "" || replacement.Name != expected.Name {
+		return errors.New("lockfile: conditional replacement requires matching non-empty names")
+	}
+	return Update(root, func(lf *Lockfile) error {
+		current, ok := lf.Get(expected.Name)
+		if !ok || !reflect.DeepEqual(current, expected) {
+			return fmt.Errorf("%w: skill %q no longer matches the expected entry", ErrEntryChanged, expected.Name)
+		}
+		lf.Upsert(replacement)
+		return nil
+	})
+}
+
+// CompareAndSwapPluginEntry is the plugins: counterpart to
+// CompareAndSwapEntry. It performs the complete-entry comparison and
+// replacement under the same advisory file lock.
+func CompareAndSwapPluginEntry(root Root, expected, replacement Entry) error {
+	if expected.Name == "" || replacement.Name != expected.Name {
+		return errors.New("lockfile: conditional plugin replacement requires matching non-empty names")
+	}
+	return Update(root, func(lf *Lockfile) error {
+		current, ok := lf.GetPlugin(expected.Name)
+		if !ok || !reflect.DeepEqual(current, expected) {
+			return fmt.Errorf("%w: plugin %q no longer matches the expected entry", ErrEntryChanged, expected.Name)
+		}
+		lf.UpsertPlugin(replacement)
 		return nil
 	})
 }

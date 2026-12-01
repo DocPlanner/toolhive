@@ -237,19 +237,35 @@ digest. This ordering predates keyless signing and is unchanged by it;
 consumers are protected by the install-side requirement for a valid
 signature, not by the publisher's ordering.
 
-**In CI:** release pushes (`.github/workflows/skills-publish.yml`, called
-only from `releaser.yml`) run `thv skill push` with no signing flags at all,
-so the ambient rung of the ladder signs them with the job's OIDC token. That
-needs `id-token: write` on both the reusable workflow's job *and* the calling
-job — GitHub caps a reusable workflow's permissions at what its caller
-declares, so granting it in only one place silently yields no token and fails
-the push.
+**In CI:** both skills workflows call the `skills-publish` action from
+[StacklokLabs/toolhive-actions](https://github.com/StacklokLabs/toolhive-actions),
+pinned by commit, with a `thv` built from the checkout. The action finds every
+directory under `skills/` with a `SKILL.md`. A directory without one is
+skipped with a warning annotation rather than failing the job, so a skill whose
+`SKILL.md` is missing or misnamed goes unpublished while the job stays green.
+The action validates each skill it finds (an error stops the job before
+anything is built), builds it once per tag, and with `push: 'true'` pushes and
+signs one tag at a time across all skills, so `latest` moves only after the
+release tag is published for every skill. Release pushes
+(`.github/workflows/skills-publish.yml`, called only from `releaser.yml`) pass
+no signing flags at all, so the ambient rung of the ladder signs them with the
+job's OIDC token. That needs `id-token: write` on both the reusable
+workflow's job *and* the calling job — GitHub caps a reusable workflow's
+permissions at what its caller declares, so granting it in only one place
+silently yields no token, and the action fails before building anything.
+
+The signer identity is the path of that reusable workflow, not of the action
+it calls, so the file must keep its name and location. The action also refuses
+to push unless `thv version` reports v0.48.0 or later; a plain `go build`
+reports a development version, so the publish workflow stamps the release tag
+into the binary with `-ldflags`, as the Taskfile and goreleaser do.
 
 Building is a separate workflow (`skills-build.yml`, called from
-`run-on-pr.yml` and `run-on-main.yml`) that publishes nothing and holds
-neither `packages: write` nor `id-token: write`. The split is the reason
-those permissions exist in one place only: the build executes repository
-code — `thv serve` and `thv skill build` — which on a pull request is code
+`run-on-pr.yml` and `run-on-main.yml`) that runs the same action with
+`push: 'false'`, publishes nothing, and holds neither `packages: write` nor
+`id-token: write`. The split is the reason those permissions exist in one
+place only: the build executes repository code — `thv serve`,
+`thv skill validate` and `thv skill build` — which on a pull request is code
 from the pull request itself, and GitHub validates a called workflow's
 permissions against its caller's statically, so a single workflow behind a
 `push:` input would have forced every caller to grant the union regardless.
@@ -326,7 +342,13 @@ flowchart TD
    - Contains `/`, `:`, or `@` -> OCI reference
    - Otherwise -> plain name (registry lookup)
 
-2. **Per-skill locking**: A mutex map keyed by (scope, name, projectRoot) prevents concurrent installs of the same skill.
+2. **Mutation locking**: User-scoped operations use a per-skill mutex.
+   Project-scoped `install`, `uninstall`, `sync`, and `upgrade` operations share
+   a transaction keyed by the canonical project root. Bounded mutex stripes
+   coordinate service instances within a process, and a stable advisory lock
+   file in the ToolHive state directory coordinates processes that share that
+   state. The transaction covers resolution, extraction, persistence,
+   dependency changes, and compensation.
 
 3. **Supply chain validation**: For OCI installs, the skill name in the artifact must match the repository name in the reference.
 
@@ -413,7 +435,7 @@ oci_tags table (reserved; not currently populated)
 
 ## Project Lock File
 
-RFC [THV-0080](https://github.com/stacklok/toolhive-rfcs/blob/main/rfcs/THV-0080-skills-lock-file.md) adds a project-level `toolhive.lock.yaml`, committed at the project root, that pins the exact content of every project-scoped skill install — the same guarantee `package-lock.json`, `Cargo.lock`, and `go.sum` provide elsewhere. Two teammates (or a CI runner) cloning the same repo restore identical skill content via `thv skill sync`, rather than whatever the source currently resolves to.
+RFC [THV-0080](https://github.com/stacklok/toolhive-rfcs/blob/main/toolhive/THV-0080-skills-lock-file.md) adds a project-level `toolhive.lock.yaml`, committed at the project root, that pins the exact content of every project-scoped skill install — the same guarantee `package-lock.json`, `Cargo.lock`, and `go.sum` provide elsewhere. Two teammates (or a CI runner) cloning the same repo restore identical skill content via `thv skill sync`, rather than whatever the source currently resolves to.
 
 **Trust model, stated plainly:** project-scoped installs are verified against Sigstore signatures, and the lock file records the trust decisions those verifications produce. On first install of a signed skill the observed signer identity is recorded (trust on first use) as the entry's `provenance:` block and **displayed to the user**; every later install, sync, and upgrade enforces that identity *inside* the Sigstore verification policy — OCI artifacts through their attached signature bundles, git commits through gitsign signature-and-chain verification (currently `provisional: true`: the transparency-log proof of signing time is not yet validated, so the replay window is unbounded until that lands). Sync additionally re-verifies each entry's stored signature bundle offline (embedded trust root, no network) before counting it current, and upgrade refuses to move to an artifact signed by a different identity without an explicit `--allow-signer-change`. An unsigned candidate is not a signer change but a failure (`unsigned-rejected`): upgrade has no unsigned-consent flag, and `--allow-signer-change` re-verifies from scratch, which an unsigned artifact still fails, so the failure names the project-scoped reinstall with `--allow-unsigned` that records the exception explicitly.
 
@@ -435,21 +457,59 @@ What is still trusted on faith, deliberately and visibly:
 
 Publishing is signed by default: `thv skill push` requires `--key` (a cosign private key), an OIDC identity token for keyless signing (supplied with `--identity-token` or acquired automatically), or an explicit `--no-sign`. Either signing path attaches the signature manifest next to the artifact, and the bundle is retrievable at install. See [Publishing](#3-publishing) for the full ladder.
 
+### Trust tiers
+
+Prefer keyless signing when an OIDC identity is available. A keyless signature
+contains a Fulcio certificate and a Rekor transparency-log entry, so ToolHive
+can determine who signed the artifact and when. That evidence supports
+catalog-declared provenance, identity-based signer-change detection, and
+signing-time or revocation policies.
+
+Key-pair signing is a lower-assurance trust tier. `--key` creates a detached
+signature with no certificate or Rekor entry. ToolHive can determine only
+whether the pinned public key verifies the artifact; it cannot identify the
+signer or signing time, distinguish a wrong key from a damaged signature,
+enforce catalog-declared provenance or identity-based signer changes, or
+consult a revocation signal. A key-pinned entry has no signing timestamp, so a
+future transparency-log policy cannot narrow its replay window. If the private
+key is compromised, each project must explicitly re-anchor the skill to a new
+trusted public key.
+
 Both paths produce an installable artifact, but they differ in what the consumer must supply. A cosign key pair carries no certificate to chain to the keyless (Fulcio) trust root, and the signing public key is recoverable neither from the artifact nor from the attached bundle — the cosign manifest defines no annotation for it. So the key has to arrive from outside the artifact: a project-scoped install of a `--key`-signed skill requires `--public-key` on first use, which verifies the signature and pins that key in the lock entry as `publicKey:`. Later installs read it back from the lock and need no flag.
 
-`--allow-unsigned` does **not** substitute for the key, in either direction: the artifact *is* signed, so it never produces the unsigned verdict that exception applies to. Nor does `--allow-signer-change` re-anchor an entry to a new key — a key-pair bundle carries no identity to observe, so honoring one would re-anchor on the strength of the caller having named it. Re-anchoring means removing the lock entry and reinstalling.
+`--allow-unsigned` does **not** substitute for the key in either direction. The
+artifact is signed, so it never produces the unsigned verdict that exception
+applies to. To re-anchor an installed skill, pass the new key to `upgrade` with
+`--allow-signer-change --public-key <PUBLIC_KEY_PATH>`. ToolHive verifies the
+candidate against that key before it replaces the recorded anchor. A public
+key without `--allow-signer-change` is rejected, and
+`--allow-signer-change` alone never records a key.
 
-Dispatch between the two paths is decided by the **lock entry, never the artifact**: a `publicKey:` pin selects the key path, a certificate pin the keyless one. Letting the artifact choose would let a republished key-signed artifact walk out of the identity its entry is pinned to. A supplied key that disagrees with what the entry pins is refused up front rather than silently ignored.
+Dispatch between the two paths is decided by the **lock entry, never the artifact**: a `publicKey:` pin selects the key path, a certificate pin the keyless one. Letting the artifact choose would let a republished key-signed artifact walk out of the identity its entry is pinned to. Outside an upgrade with explicit signer-change consent, a supplied key that disagrees with what the entry pins is refused rather than silently ignored.
 
 Verifying a key-pair signature binds it to the artifact explicitly. The signature covers cosign's simple-signing payload, and signature manifests are discovered by a tag derived from the digest being verified — so attachment proves nothing about which artifact a signature describes. The payload digest is reconstructed from the requested reference and each candidate must sign exactly those bytes, which is what stops one artifact's signature from being replayed onto another by copying its signature layer into that artifact's `.sig` manifest (`bundleSignsPayload`).
 
 Once an entry is pinned, the key does its job on the lock-driven operations too, because the anchor is read from the entry rather than supplied again:
 
 - **`sync`** re-verifies the stored bundle against the pinned key offline. This has to be a distinct path — the keyless verifier refuses a key-pinned entry, and sync reads a refusal as drift it can heal by reinstalling, so a key-pinned skill would report as modified on every run and `--check` would fail permanently on a project that is in fact intact.
-- **`upgrade`** applies the pinned key to the candidate. Verifying against it *is* the evidence the signer has not changed, since there is no certificate identity to compare. The candidate is measured against the pin whether or not `--allow-signer-change` was passed, and the two modes differ in exactly one case: a candidate that conclusively no longer verifies against the key *and* carries a keyless signature that does verify is a genuine key-to-keyless move — blocked as a signer change without the override, and permitted with it, which drops the recorded key and re-anchors to the observed identity. Everything else is the same in both modes. A candidate signed by a *different* key is a failure: re-anchoring in place is not supported, so it needs an uninstall and a reinstall, and the failure prints that command. An unsigned candidate is an `unsigned-rejected` failure rather than a signer change, because upgrade has no unsigned-consent flag and `--allow-signer-change` is not one — it re-verifies from scratch, which an unsigned artifact still fails. And an operational failure — registry, transport, or context — is never read as evidence about which key signed the artifact: it fails the plan and leaves the pin exactly where it was, in both modes, so a transient fault under a project-wide override cannot unpin an artifact that still carries a valid signature by the pinned key. The override is also narrowed per entry: a skill that needs it does not unpin every key-pinned skill beside it.
-- **`sync --adopt`** refuses a key-signed install. Adoption back-fills trust from what the stored bundle reveals, and a key-pair bundle reveals no identity and does not carry the key; recording the install as unsigned instead would file a false trust decision about an artifact that is signed.
-
-Scope for v1 (issue [#6442](https://github.com/stacklok/toolhive/issues/6442)): `--public-key` is accepted on `install` only — `upgrade` and `sync` use the anchor the lock already records and take no key of their own, and in-place re-anchoring to a different key is deliberately not offered. The plugins surface carries the same contract, flag for flag: `thv ai-plugin push --key`, `thv ai-plugin install --public-key`, the same lock-first dispatch, and the same install-only scope.
+- **`upgrade`** evaluates a candidate against one complete signature snapshot.
+  A key-pinned entry tries its recorded key first, and that key remains the
+  anchor whenever it verifies. After a conclusive mismatch,
+  `--allow-signer-change --public-key <PUBLIC_KEY_PATH>` can verify and record a
+  replacement key. If the replacement key does not apply, the existing
+  keyless signer-change policy still decides the entry. Registry, transport,
+  and context errors leave the decision unresolved and preserve the old
+  anchor. The permission is narrowed per entry, so one replacement key does
+  not unpin other skills in a project. Upgrade also evaluates signatures when
+  the content digest is unchanged, because OCI signature attachments can
+  change independently. A successful trust-only update refreshes the stored
+  signature bundle and, when the selected anchor differs, the lock trust state
+  without reinstalling content.
+- **`sync --adopt`** accepts `--public-key <PUBLIC_KEY_PATH>` for key-pair-signed
+  installs. ToolHive verifies the stored bundle against that key and the
+  installed digest before recording the key as the anchor. Keyless installs
+  continue to adopt their certificate identity, and unsigned installs still
+  require `--allow-unsigned`.
 
 Plugins carry the same trust model over the same lock file: project-scoped plugin installs are recorded under the file's `plugins:` key, verified on the same TOFU/`allow_unsigned`/`allow_signer_change` terms, and published signed-by-default through `thv ai-plugin push`. See [Trust Model](14-plugins-system.md#trust-model) in the plugins document for what differs.
 
@@ -504,7 +564,20 @@ Reinstalling *at the pinned reference* (never re-resolving `source`) uses `build
 
 ### Upgrade
 
-`thv skill upgrade [name...]` re-resolves each targeted entry's `source` (via the same git/OCI/registry dispatch order `Install` uses, stopping short of extraction — `resolveLatestState`) and installs newer content when the resolved digest changed. Entries pinned to an immutable reference (an OCI digest, or a git reference already pinned to a full commit hash — `isImmutableSource`) are reported not-upgradable. `--preview` reports what would change without persisting it (an OCI preview still pulls the artifact into the local store — there's no lighter "digest only" primitive — so it is not fully side-effect-free, matching the RFC's own caveat). `--allow-ref-change` permits the resolved reference itself changing; `--fail-on-changes` gives CI a freshness gate — it evaluates the same plan, never installs, and returns the full outcome set (exit codes are derived client-side from the outcomes, so a genuine resolution failure still surfaces as a partial failure rather than "lock is stale").
+`thv skill upgrade [name...]` re-resolves each targeted mutable entry's `source`
+through the same git, OCI, and registry dispatch order that `Install` uses. It
+installs newer content when the resolved digest changes. A Git source pinned to
+a full commit hash is not upgradable. An OCI digest reference has immutable
+content, but upgrade can still evaluate its separately attached signatures and
+apply a trust-only re-anchor when you pass
+`--allow-signer-change --public-key <PUBLIC_KEY_PATH>`.
+`--preview` reports content and trust changes without persisting them. An OCI
+content preview still pulls the artifact into the local store because there is
+no lighter digest-only operation.
+`--allow-ref-change` permits the resolved repository to change.
+`--allow-signer-change --public-key <PUBLIC_KEY_PATH>` proposes a replacement key,
+and `--fail-on-changes` treats content and trust-only updates as changes while
+leaving the installation untouched.
 
 **Implementation:** `pkg/skills/skillsvc/upgrade.go`
 
@@ -536,7 +609,7 @@ Exit codes follow a CI-oriented contract distinct from the generic `1` used else
 | `POST` | `/` | Install a skill |
 | `GET` | `/{name}` | Get skill info |
 | `DELETE` | `/{name}` | Uninstall a skill |
-| `POST` | `/validate` | Validate a SKILL.md |
+| `POST` | `/validate` | Validate a SKILL.md (result format: [skills-validation.md](../skills-validation.md)) |
 | `POST` | `/build` | Build skill to OCI artifact |
 | `POST` | `/push` | Push built skill to registry |
 | `GET` | `/builds` | List local builds |

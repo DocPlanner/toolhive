@@ -71,7 +71,7 @@ func TestMiddlewareSkillsGet(t *testing.T) {
 	}
 }
 
-func TestMiddlewareDeniesSkillsGetWithDuplicateURI(t *testing.T) {
+func TestParsingMiddlewareRejectsSkillsGetWithDuplicateURI(t *testing.T) {
 	t.Parallel()
 
 	for _, params := range []string{
@@ -85,9 +85,15 @@ func TestMiddlewareDeniesSkillsGetWithDuplicateURI(t *testing.T) {
 			handlerCalled = true
 		}), nil)).ServeHTTP(rr, skillRequest(t, "skills/get", params))
 
-		assert.Equal(t, http.StatusForbidden, rr.Code)
+		assert.Equal(t, http.StatusBadRequest, rr.Code)
 		assert.False(t, handlerCalled)
 		assert.Zero(t, authorizer.calls)
+
+		var response map[string]any
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+		errorBody, ok := response["error"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, float64(mcpparser.CodeInvalidRequest), errorBody["code"])
 	}
 }
 
@@ -105,6 +111,69 @@ func TestMiddlewareDeniesSkillsGetWithoutURI(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rr.Code)
 		assert.False(t, handlerCalled)
 		assert.Zero(t, authorizer.calls)
+	}
+}
+
+// A number that overflows float64 anywhere in params must never leave the
+// request authorized as a different (empty) resource than the backend executes
+// (GHSA-vpfq-5j3m-j36r). The forbid below is the only thing protecting prod_deploy.
+func TestParsingMiddlewareRejectsOutOfRangeNumberBeforeAuthz(t *testing.T) {
+	t.Parallel()
+
+	authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
+		Policies: []string{
+			`permit(principal, action == Action::"call_tool", resource);`,
+			`forbid(principal, action, resource == Tool::"prod_deploy");`,
+		},
+		EntitiesJSON: `[]`,
+	}, "")
+	require.NoError(t, err)
+
+	handlerCalled := false
+	rr := httptest.NewRecorder()
+	mcpparser.ParsingMiddleware(Middleware(authorizer, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		handlerCalled = true
+	}), nil)).ServeHTTP(rr, skillRequest(t, "tools/call",
+		`{"name":"prod_deploy","arguments":{},"_meta":{"x":1e1000}}`))
+
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.False(t, handlerCalled)
+
+	var response map[string]any
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &response))
+	errorBody, ok := response["error"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(mcpparser.CodeInvalidRequest), errorBody["code"])
+}
+
+// Defense in depth: a name/uri that is missing, empty or not a string yields an
+// empty resource ID, which must be denied rather than handed to the authorizer
+// (whose policy might permit an empty identifier), as skills/get already does.
+func TestMiddlewareDeniesTargetedMethodsWithoutResourceID(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct{ name, method, params string }{
+		{"tools_call_empty_object", "tools/call", `{}`},
+		{"tools_call_empty_name", "tools/call", `{"name":""}`},
+		{"tools_call_non_string_name", "tools/call", `{"name":42}`},
+		{"prompts_get_empty_name", "prompts/get", `{"name":""}`},
+		{"prompts_get_non_string_name", "prompts/get", `{"name":42}`},
+		{"resources_read_empty_object", "resources/read", `{}`},
+		{"resources_read_non_string_uri", "resources/read", `{"uri":42}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			authorizer := &stubAuthorizer{allowed: true}
+			handlerCalled := false
+			rr := httptest.NewRecorder()
+			mcpparser.ParsingMiddleware(Middleware(authorizer, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				handlerCalled = true
+			}), nil)).ServeHTTP(rr, skillRequest(t, tt.method, tt.params))
+
+			assert.Equal(t, http.StatusForbidden, rr.Code)
+			assert.False(t, handlerCalled)
+			assert.Zero(t, authorizer.calls)
+		})
 	}
 }
 
@@ -155,7 +224,7 @@ func TestSkillsListResponseFilterFailsClosed(t *testing.T) {
 			t.Parallel()
 			rr := httptest.NewRecorder()
 			rr.Header().Set("Content-Type", "application/json")
-			writer := NewResponseFilteringWriter(rr, &stubAuthorizer{allowed: true}, httptest.NewRequest(http.MethodPost, "/messages", nil), "skills/list", nil, nil)
+			writer := newTestFilteringWriter(rr, &stubAuthorizer{allowed: true}, httptest.NewRequest(http.MethodPost, "/messages", nil), "skills/list", nil, nil)
 			body, err := jsonrpc2.EncodeMessage(&jsonrpc2.Response{ID: jsonrpc2.Int64ID(1), Result: json.RawMessage(tt.body)})
 			require.NoError(t, err)
 			_, err = writer.Write(body)
@@ -181,7 +250,7 @@ func TestSkillsListResponseFilterSkipsAuthorizerErrors(t *testing.T) {
 	}}
 	rr := httptest.NewRecorder()
 	rr.Header().Set("Content-Type", "application/json")
-	writer := NewResponseFilteringWriter(rr, authorizer, httptest.NewRequest(http.MethodPost, "/messages", nil), "skills/list", nil, nil)
+	writer := newTestFilteringWriter(rr, authorizer, httptest.NewRequest(http.MethodPost, "/messages", nil), "skills/list", nil, nil)
 	body, err := jsonrpc2.EncodeMessage(&jsonrpc2.Response{ID: jsonrpc2.Int64ID(1), Result: json.RawMessage(`{"skills":[
 		{"uri":"mcp://example/allowed"},{"uri":"mcp://example/error"}]}`)})
 	require.NoError(t, err)
@@ -235,7 +304,7 @@ func TestSkillsListResponseFilterSSE(t *testing.T) {
 			require.NoError(t, err)
 			rr := httptest.NewRecorder()
 			rr.Header().Set("Content-Type", "text/event-stream")
-			writer := NewResponseFilteringWriter(rr, tt.authorizer, skillRequest(t, "skills/list", `{}`), "skills/list", nil, nil)
+			writer := newTestFilteringWriter(rr, tt.authorizer, skillRequest(t, "skills/list", `{}`), "skills/list", nil, nil)
 			_, err = writer.Write(append(append([]byte("data: "), payload...), []byte("\n\n")...))
 			require.NoError(t, err)
 			require.NoError(t, writer.FlushAndFilter())

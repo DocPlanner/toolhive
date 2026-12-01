@@ -4,7 +4,10 @@
 fork patches we carry. Upstream releases are brought in with a merge commit
 (`Merge upstream vX.Y.Z into dp-stable`), never a rebase.
 
-Merge base: upstream **v0.49.0** (`e532cf07d`), merged in `94089223d` (PAIINFRA-249). v0.48.0 was skipped.
+Merge base: upstream **v0.71.0** (`3e1b3c26c`), merged in the "Merge upstream v0.71.0 into dp-stable"
+commit of PAIINFRA-253. That PR first merges **v0.51.4** (`61aaf42df`) in a commit of its own: it is the
+fallback image if v0.52+ fails on staging, and it runs on the v0.71.0 CRDs (they are additive).
+v0.50.0 to v0.51.3 and v0.52.0 to v0.70.1 were not merged one by one.
 
 Goal: carry as few patches as possible. Each row below says what the patch does, why DocPlanner
 needs it, and when it can go. Check the "Drop when" column on every upstream merge.
@@ -24,60 +27,57 @@ commit](#changes-that-live-only-in-a-merge-commit)), so replaying the commits al
 | vMCP Service/Deployment AlreadyExists and Conflict errors requeue (in upstream's `createDeployment`/`updateDeployment` since v0.47.1) | Create/update races marked the vMCP as failed | `0532bd27f`, merge v0.47.1 | Upstream requeues on these errors |
 | vMCP drift check also compares nodeSelector, tolerations and affinity | Scheduling changes did not roll the vMCP | `3a8e50139` (the MCPServer StatefulSet cleanup from the same commit was removed in PAIINFRA-243: since upstream #6379 the MCPServer owns a StatefulSet with that name) | Upstream checks scheduling drift |
 | Explicit `spec.config.backends` merged with the discovered backends (explicit wins on the same name) | Hubs declare remote backends there; upstream overwrites the list | `8e474c8b2` | Upstream merges static backends |
-| MCPServer Service reconciled before the Deployment; `status.URL` follows port changes; `targetPort` drift detected | A port change left vMCP routing to a stale port | `5df636980` | Upstream updates the URL and targetPort |
+| MCPServer Service reconciled before the Deployment; `status.URL` follows port changes. Since v0.71.0 the drift check is upstream's `ServicePortsDrifted` (it compares `targetPort` too) with the TLS listener port | A port change left vMCP routing to a stale port | `5df636980`, merge v0.71.0 | Upstream updates the Service before the Deployment and updates the URL |
 | RunConfig checksum taken from the ConfigMap writer | A stale cache read meant config changes did not roll the pods | `e88959899` | Upstream stops reading the checksum back |
 | Proxyrunner and vMCP pods take nodeSelector, tolerations and affinity from `spec.podTemplateSpec`; operator PodDisruptionBudget. Since v0.47.1 a field set in `resourceOverrides.proxyDeployment` wins and an unset field falls back to the template (`mcpServerProxyScheduling`, used by build and drift check) | Proxies must run on the backend's node pool; HA for the operator | `5b6448a0d`, merge v0.47.1 | Upstream schedules the proxyrunner from the template (or our values move to `resourceOverrides.proxyDeployment`) |
 | Proxyrunner deletes a stuck old-revision pod when a StatefulSet rollout stalls (`pods: delete` in the roles) | Rollouts hung on a crash-looping old pod | `baa5927f2`, `9c8b62f61` | Upstream handles stalled rollouts |
 | Operator ClusterRole and RoleBinding names from `operator.rbacName` | The prod and stg operators run in the same cluster | `808a8a693` | Upstream templates the names |
-| `sessionStorage.usernameRef`: Redis ACL username for MCPServer, MCPRemoteProxy and vMCP | Our Dragonfly uses ACL users, not only a password | `8d09330f5`, merge v0.28.3 | Upstream adds a username field |
-| MCPOIDCConfig `allowedClientIds`, optional `oidcConfigRef.audience`, `client_id` fallback in the token validator | Cognito `client_credentials` tokens have no `aud` | `6d9eee4c1`, `78034a265`, `106deb1b5` | Upstream validates by client ID |
+| `sessionStorage.usernameRef`: Redis ACL username for MCPServer, MCPRemoteProxy and vMCP. The env builders also give upstream's global default password (`DefaultRedisConfig`, injected since v0.71.0) when `sessionStorage` is unset | Our Dragonfly uses ACL users, not only a password | `8d09330f5`, merge v0.28.3, merge v0.51.4, merge v0.71.0 | Upstream adds a username field |
+| Go validation of the auth-server Redis storage block (`validateAuthServerStorage` in `mcpexternalauthconfig_types.go`): `redis` required for type `redis`, `addr` or `sentinelConfig` (not both), `clusterMode` needs `addr`, `sentinelTls` needs `sentinelConfig` | A wrong storage block gets a clear validation error, not a failure when the auth server starts. An earlier version of this file listed it as dropped in v0.42.1; the code was never removed | `8d09330f5`, merge v0.28.3, merge v0.32.0 | Upstream CEL rules cover the same checks |
+| MCPOIDCConfig `allowedClientIds`, optional `oidcConfigRef.audience`, `client_id` fallback in the token validator (`validateAudienceOrClientID`; upstream's new subject restriction still applies after it) | Cognito `client_credentials` tokens have no `aud` | `6d9eee4c1`, `78034a265`, `106deb1b5`, merge v0.71.0 | Upstream validates by client ID |
 | `MCPServer.spec.secrets` list key is `name` + `key` | One Secret supplies several keys | `b736c5bbb` | Upstream changes the list key |
 
 ### Auth, auth server, authz, audit
 
 | Change | Why | Commit(s) | Drop when |
 |---|---|---|---|
-| 401 with `WWW-Authenticate` when `authz.primaryUpstreamProvider` has no token (empty provider names ignored) | Clients log in again on 401, not on 403 | `44b70f6a5`, `f387a57f2` | Upstream returns 401 for a missing upstream token |
-| `upstreamInject` with `providerName: caller` forwards the already-validated caller bearer token to the backend | Lets a backend authenticate the hub caller with the same token, without the embedded auth server | `c333920ac` | Upstream supports forwarding the caller token |
+| 401 with `WWW-Authenticate` when `authz.primaryUpstreamProvider` has no token (empty provider names ignored) | Clients log in again on 401, not on 403. Upstream #6846 (v0.56) answers 401 only when the session has no upstream access token at all, not when the required provider is missing and another one is present | `44b70f6a5`, `f387a57f2`, merge v0.71.0 | Upstream returns 401 for a missing required provider |
+| `upstreamInject` with `providerName: caller` forwards the already-validated caller bearer token to the backend. Since v0.71.0 it refuses an identity admitted after its token expired (#7339); other providers go through upstream's `upstreamCredentials` | Lets a backend authenticate the hub caller with the same token, without the embedded auth server | `c333920ac`, merge v0.71.0 | Upstream supports forwarding the caller token |
 | DCR and CIMD without `scope` default to `scopesSupported` (RFC 7591) | Clients that register without `scope` got no scopes. Upstream grants `DefaultScopes` ∩ `scopesSupported` since v0.47 (#6186) | `16c2fba5e`, `7019ea20c`, merge v0.47.1 | `baselineClientScopes` set to `scopesSupported` in our values gives the same result |
 | Upstream-token writes (`StoreUpstreamTokens` and, since v0.49.0, `CompareAndSwapUpstreamTokens`) use WATCH/MULTI instead of Lua, through one helper (`writeUpstreamTokens`). The CAS compares the stored refresh token inside the watched transaction. `redis_dragonfly_integration_test.go` runs them against a Dragonfly container | Upstream's scripts build the user-set keys at run time (`ARGV[4]..userID`); Dragonfly rejects keys a script did not declare | `907d7040d`, merge v0.28.3, merge v0.49.0 | Upstream stops using Lua there, or we leave Dragonfly (the Dragonfly test's first case fails when Dragonfly accepts undeclared keys) |
+| `DeleteUpstreamTokensForProvider` uses WATCH/MULTI instead of upstream's `deleteUpstreamTokensForProviderScript` (#7303, v0.69). It watches the row, the session index and the row's user set, type-checks both sets before any change (WRONGTYPE leaves everything as it was), and retries when a watched key changes. The Dragonfly test also runs every other auth server script once, to catch a new undeclared key | The script builds the user-set key as `ARGV[1]..userID`, which Dragonfly rejects | "Run the per-provider upstream token delete without Lua on Dragonfly" (PAIINFRA-253) | Together with the row above |
 | Audit user name falls back to the `username` claim | Cognito access tokens have no `name` or `email` | `a40493885` | Upstream reads `username` |
-| Client JSON-RPC responses (replies to elicitation, sampling, roots) pass through authz and the validating webhook. Only a body with no `method` member and a `result` or `error` counts as a reply (`ParsedMCPRequest.IsClientResponse`) | Upstream answers them with 400, so server-to-client requests never complete | `f22ee7fa6`, v0.42.1 follow-up | Upstream parses responses |
+| Client JSON-RPC responses (replies to elicitation, sampling, roots) pass through authz and the validating webhook. A body that upstream's strict `DecodeMessage` admitted as a reply (no `method`, exactly one of `result`/`error`, no duplicate or aliased members) is marked in the context (`mcp.IsAdmittedClientResponse`); `GetParsedMCPRequest` stays nil, as upstream's consumers expect. Only the authz middleware reads the marker. `RepublishParsedMCPRequest` still accepts requests only | Upstream answers them with 400, so server-to-client requests never complete | `f22ee7fa6`, v0.42.1 follow-up, merge v0.51.4, "Keep upstream's parsed-request contract for client replies" | Upstream parses responses |
 
 ### Proxy runner and transport
 
 | Change | Why | Commit(s) | Drop when |
 |---|---|---|---|
 | `TOOLHIVE_PROXY_SESSION_TTL` sets the proxy session TTL | No CRD field exists; we set 24 h (docplanner-helm `mcpservers.yaml`) to match vMCP sessions | `3a0b285c6`, `d104dfc9f` | Upstream adds a TTL field |
-| Proxy tuning env from `spec.env` mirrored into the runner process; on Kubernetes the proxy keeps running after repeated backend health failures (`pkg/runner/proxy_env.go`) | The env reached only the backend container, so the proxy kept a 2 h TTL and backends idle for 2 h answered 404 | `48c702ff2` | Upstream exposes these settings |
-| Shallow `/health` on the transparent proxy | The proxyrunner health check pinged the backend, so a slow backend failed the proxy's own probe | `5d7663669` | Upstream separates liveness from backend health |
-| The Host header stays the configured target host when `backend_url` pins a pod IP; any other Host is rewritten to the URL host, as upstream does | Backends with strict host validation rejected the pod IP | `ce851b471`, v0.42.1 follow-up | Upstream keeps the target Host |
-| HTTP 400 "no valid session ID" or "expired session ID" counts as a lost session (re-initialize and replay); only the first 4 KiB of the body are read | TypeScript SDK servers and mcp-for-argocd answer 400, not 404 | `8abac892e`, `16ffb4874`, merge v0.42.1 | Upstream treats these as session loss |
+| Proxy Redis session store built by `newTransportSessionStorage` (ACL username; since v0.71.0 also upstream's session TLS settings) | See `usernameRef` above | `8d09330f5`, merge v0.71.0 | With `usernameRef` |
+| Proxy tuning env from `spec.env` mirrored into the runner process; on Kubernetes the proxy keeps running after repeated backend health failures (`pkg/runner/proxy_env.go`; since v0.71.0 it returns upstream's `failureCounted` outcome) | The env reached only the backend container, so the proxy kept a 2 h TTL and backends idle for 2 h answered 404 | `48c702ff2`, merge v0.51.4, merge v0.71.0 | Upstream exposes these settings |
+| The Host header stays the configured target host when `backend_url` pins a pod IP, both in `RoundTrip`'s session routing (moved there from `Rewrite` in v0.51) and in the re-initialize replay; any other Host is rewritten to the URL host, as upstream does | Backends with strict host validation rejected the pod IP | `ce851b471`, v0.42.1 follow-up, merge v0.51.4 | Upstream keeps the target Host |
+| HTTP 400 "no valid session ID" or "expired session ID" counts as a lost session (re-initialize and replay on upstream's owner-bound recovery); only the first 4 KiB of the body are read | TypeScript SDK servers and mcp-for-argocd answer 400, not 404 | `8abac892e`, `16ffb4874`, merge v0.42.1, merge v0.51.4 | Upstream treats these as session loss |
 | Streamable proxy answers a timeout or failure with a JSON-RPC error, not HTTP 504/500 | vMCP got a transport error instead of a call error | `cce5872bd` | Upstream returns JSON-RPC errors |
-| `ValidatingCache.Remove` and `EvictIdle` (with the `lastUsed` record) | The vMCP session cache needs eviction and close. Since v0.49.0 they use upstream's buffered `onEvict` (#6549), which runs outside the lock | `036974570`, `51de52641`, merge v0.49.0 | Upstream adds per-key and idle eviction |
 
 ### Virtual MCP server
 
 | Change | Why | Commit(s) | Drop when |
 |---|---|---|---|
-| Backend init timeout from `failureHandling.healthCheckTimeout`, else `timeouts.default` (`serve_timeouts.go`) | The configured timeouts were not wired to backend initialization | `5feb1b1c9`, merge v0.23.1 | Upstream makes it configurable |
+| Backend init timeout: upstream's `operational.timeouts.backendInit` (v0.50) wins; when it is unset, `failureHandling.healthCheckTimeout`, else `timeouts.default` (`serve_timeouts.go`, used by upstream's `sessionFactoryOptions`) | The configured timeouts were not wired to backend initialization | `5feb1b1c9`, merge v0.23.1, merge v0.51.4 | Every rendered vMCP sets `backendInit` (PAIINFRA-257); then drop the fallback |
 | Session TTL from the config file, the `--session-ttl` flag winning | Session lifetime must match the 24 h of the proxies | `d104dfc9f` | Upstream wires `sessionTTL` |
-| Session Redis ACL username wired on the Serve path | See `usernameRef` above | `bafe4d46a` | With the row above |
-| Cached sessions closed on DELETE and after one session TTL idle on this replica (`FactoryConfig.IdleTTL`) | Upstream evicts only on the next Get, which never comes after a DELETE, so backend connections leaked | `036974570`, `51de52641`, merge v0.42.1 | Upstream closes on Terminate |
+| Session Redis ACL username wired on the Serve path (since v0.71.0 in upstream's `sessionRedisConfig`, which the optimizer store also uses) | See `usernameRef` above | `bafe4d46a`, merge v0.71.0 | With the row above |
 | Health probes between vMCPs neither create sessions nor list capabilities; the probe header never sets the `healthcontext` marker; a probe may only initialize, ping and list (else 403). The header constants live in `health/context` so `pkg/vmcp/client` does not import `pkg/vmcp/health` | A hub probing peer vMCPs opened a session with backend connections per probe; the header must not switch outgoing auth to service credentials | `46dd7a465`, `37d40cf78`, `43623c120` | Upstream has a lightweight peer probe |
 | Health checks of Kubernetes-managed MCPServer backends use the reconciled workload status; others keep the MCP probe (`backendChanged` also restarts the check on a workload status change, next to upstream's AuthConfig check) | Each periodic check opened a full MCP session to every backend | `5d7663669`, merge v0.47.1 | Upstream reads workload status |
-| No `structuredContent` synthesized for tools without an output schema, on errors too | Strict clients (Cursor) reject a result whose structured content does not match the schema | `a22a3fb96` | Upstream stops synthesizing it |
 | Backend call errors wrapped with their class (`wrapBackendError`) on call, read and prompt | A backend timeout reached the client as a generic error, so the timeout chain could not be told apart | `cce5872bd` | Upstream classifies backend errors on every path |
-| Partial capabilities: a query that misses a backend is marked partial and cached at most 5 s; a `tools/call` for a tool the session lacks tops the store up (own caller, not optimizer, add-only); `capabilityQueryTimeout` 10 s | Upstream caches a partial view 30 s and fills a store once, so calls failed with "tool not found" (PAIINFRA-343) | `d6d76710c`, `e2393c8d7`, `96a25efd3` | Upstream fixes #5786; replace the timeout with #6411 (v0.45) |
-| A GET listen stream for a session bound to another identity gets 403 (`listenStreamGuardMiddleware`) | The SDK opens the stream for anyone with the session ID, on any pod, and routes the session's elicitation and sampling requests to it | merge v0.42.1 (replaces `ab1b5b667`, `fccda6842`, `854448185`) | Upstream checks the caller on GET |
+| Partial capabilities: a query that misses a backend is marked partial and cached at most 5 s (a per-entry TTL in upstream's singleflight caching aggregator since v0.71.0); a `tools/call` for a tool the session lacks tops the store up (own caller, not optimizer, add-only, inside upstream's `openRequests`); `capabilityQueryTimeout` 10 s | Upstream caches a partial view for the full TTL and fills a store once, so calls failed with "tool not found" (PAIINFRA-343) | `d6d76710c`, `e2393c8d7`, `96a25efd3`, merge v0.71.0 | Upstream fixes #5786; replace the timeout with #6411 (v0.45) |
 
 ### CI, tests, dependencies
 
 | Change | Why | Commit(s) | Drop when |
 |---|---|---|---|
-| Jobs on `ubuntu-latest`; golangci-lint v2.14.0 with `only-new-issues` | The public repo gets no large runners; upstream's lint debt must not block fork PRs | `b387fe750` | Never (fork CI) |
-| Lifecycle e2e with 4 ginkgo processes; optimizer e2e timeout 90 s; managed-backend health assertion skipped | Smaller runners; managed backends are checked from workload status | `22368126a`, `05373f634`, `560253e96` | With the runner and health rows |
-| Module versions above upstream (at v0.49.0: x/crypto, x/net, x/sync, x/sys, x/term, x/text, x/tools, chi, go-jose v4, klauspost/compress, zipkin exporter) | govulncheck findings | `fd8d45c58`, `f90409530`, `b3929efa7` | Upstream reaches the same versions |
+| Jobs on `ubuntu-latest`; golangci-lint (v2.15.0 since v0.71.0) with `only-new-issues`; reusable workflows called as `./.github/workflows/...` (upstream moved to `$/` in v0.51) | The public repo gets no large runners; upstream's lint debt must not block fork PRs | `b387fe750`, merge v0.51.4, merge v0.71.0 | Never (fork CI) |
+| Lifecycle e2e with 4 ginkgo processes (`E2E_PROCS`, next to upstream's `!entra-live` filter); optimizer e2e timeout 90 s; managed-backend health assertion skipped | Smaller runners; managed backends are checked from workload status | `22368126a`, `05373f634`, `560253e96`, merge v0.71.0 | With the runner and health rows |
 
 ## Notes
 
@@ -166,6 +166,29 @@ merge (PAIINFRA-243): since v0.45.0 (#6379) the MCPServer owns a StatefulSet wit
 | Cache eviction | Upstream's buffer-and-drain `onEvict` (#6549) replaces the fork's `detached` map; `Remove` and `EvictIdle` remove under `mu` and drain afterwards |
 | Redis ACL username | `redisconn.Config.Username` set next to upstream's set-but-empty password check (#6551) in `buildSessionDataStorage`; `newTransportSessionStorage` kept for the proxy runner |
 
+### Merge upstream v0.51.4
+
+| Behaviour | How it was re-applied |
+|---|---|
+| Client JSON-RPC responses | Ported onto upstream's admission rewrite (a6e228c98, GHSA fix: every POST body is validated regardless of `Content-Type`). `parsedMCPMessage` recognises an admitted response (after the v0.71.0 merge it is marked in the context, not published); the raw-body `isClientResponse` check is gone because `DecodeMessage` already rejects method/result mixes, duplicates and aliases. Upstream's `client_response` cases in `TestMiddlewareNonJSONPostCedarDecisions` expect 200 in the fork |
+| Transparent proxy | Rebuilt from upstream's owner-bound version (sessions bound to `iss + sub`, v0.51.0). Re-applied: 400 lost-session re-init, logical Host on routing and replay, shallow `/health`, session TTL from env, keep running on Kubernetes |
+| Redis credential env | Fork `usernameRef` + `passwordRef` builders kept; upstream's global default Redis password used when `sessionStorage` is unset |
+| Auth server Redis | Fork WATCH/MULTI write kept; upstream's `newStoredUpstreamTokens` (with `SessionExpiresAt`) used by it |
+| Backend init timeout | Upstream's `sessionFactoryOptions` taken; `backendInitTimeoutFromConfig` prefers `timeouts.backendInit` |
+| Peer probe | `ParsingMiddleware` now rejects an unparsable probe body with 400 before the probe check (was 403) |
+
+### Merge upstream v0.71.0
+
+| Behaviour | How it was re-applied |
+|---|---|
+| Redis credential env | Builders take upstream's injected `DefaultRedisConfig` instead of reading the operator env; `usernameRef` kept next to the new `sessionStorage.tls` |
+| Session TLS | `newTransportSessionStorage` (proxy runner) and `sessionRedisConfig` (vMCP) pass upstream's TLS settings and keep the ACL username |
+| Token validator | `client_id` fallback moved into `validateAudienceOrClientID`, called from upstream's `validateClaimsExceptExpiry`; `allowedClientIds` set in upstream's `oidcTokenValidatorConfig`; the required-provider check writes into upstream's `failed` map (now `map[string]error`) |
+| MCPServer Service | Fork's early Service update passes upstream's `tlsListener`; upstream's port drift check replaces the fork's `targetPort` check |
+| Partial capabilities | Per-entry TTL in upstream's rewritten caching aggregator (`store`, `lookup`, `pruneExpired`); `Metadata.Partial` kept next to upstream's `UnavailableLists` |
+| Tool top-up | Fork check runs before upstream's `openRequests.begin` |
+| Storage validation | `validateAuthServerStorage` call moved into the embedded auth server validation after upstream split it |
+
 ## Dropped patches
 
 Patches that no longer change anything relative to upstream, or whose code path upstream removed.
@@ -191,7 +214,6 @@ They stay in history; don't re-apply them on a replay.
 | `c2cb472a2` (what was left), `f387a57f2` (authz part) | Typed upstream-auth error in Cedar, 401 classification in authz middleware and response filter, list filtering failing on an authorizer error | `44b70f6a5` already answers 401 before authz runs, and upstream #5651 answers 401 on a failed refresh. Upstream now denies with a fixed 403 (#5841, #5850, #6066). Dropped in the v0.42.1 merge. |
 | `497da99ae` | Default the sole allowed audience on every grant; require `resource` with several audiences | Upstream defaults the sole audience for `authorization_code`, and fosite carries it into refresh grants. Dropped in the v0.42.1 merge. |
 | `9db565784`, `08d687ac6` | Structured token-endpoint error logs with refresh-failure classification | Upstream logs the error; `oauth_debug` could carry request fragments. Dropped in the v0.42.1 merge. |
-| `8d09330f5` (validation) | Go validation of the auth-server Redis storage block | CEL rules and `controllerutil` cover it (only the `sentinelTls` with `addr` check is gone). Dropped in the v0.42.1 merge. |
 | `ee875852d`, `afc71f865` | `health/exposure.go`: new sessions connect only to backends eligible for exposure | Upstream #6162 (`BackendHealth`, `health.ShouldAdvertise`); upstream also tries `Unknown` backends. Dropped in the v0.42.1 merge. |
 | `ab1b5b667`, `fccda6842`, `854448185` | GET re-registration guard: attach or reject in the registration hook, wait for the creating pod, HTTP checks | mcpcompat never runs the hook outside `initialize`, so a GET cannot re-bind (`TestCrossPodSessionRebind`). The caller check lives on in `listenStreamGuardMiddleware`. Dropped in the v0.42.1 merge. |
 | `bafe4d46a`, `7f57d1f6f` (SDK sweep) | `sessionIDManagerResolver`, `WithSessionIdleTTL`, `Shutdown` of the SDK sweeper | mcpcompat has no idle sweep. Dropped in the v0.42.1 merge. |
@@ -205,3 +227,8 @@ They stay in history; don't re-apply them on a replay.
 | `8071da52d` | vMCP env compared semantically, labels and annotations as a subset, status setters skip unchanged values | Upstream #6377 (v0.49.0) compares env semantically and labels as a subset; `MutateAndPatchStatus` skips an empty patch (#4942). Dropped in the v0.49.0 merge. |
 | `036974570`, `51de52641` (detach part) | `onEvict` called outside the lock through a `detached` map | Upstream #6549 buffers evictions and drains them outside the lock. Dropped in the v0.49.0 merge. |
 | `f90409530` (ignore list) | Extra govulncheck ignores (GO-2026-4514, -4883, -4887, -5617, -5668, -5746) | Upstream's list since the Go 1.27 bump (#6639) is used as is. Dropped in the v0.49.0 merge. |
+| `036974570`, `51de52641` (cache and idle sweep) | `ValidatingCache.Remove` and `EvictIdle` with the `lastUsed` record; `FactoryConfig.IdleTTL` sweep | Upstream adds `Remove` (#6807), closes the cached session on Terminate (#6762) and sweeps cached sessions whose storage record is gone (#6932). A session idle on one replica but alive in storage now stays cached until LRU eviction or expiry. Dropped in the v0.71.0 merge. |
+| `a22a3fb96` | No synthesized `structuredContent` for tools with an output schema (`ToolResultStructuredContent`, `BackendTarget.OutputSchema`) | Upstream #7309 (v0.69) never synthesizes it; composite workflows build their step output from `Content`. Dropped in the v0.71.0 merge. |
+| `fd8d45c58`, `f90409530`, `b3929efa7` (versions) | Module versions above upstream for govulncheck | v0.71.0 is at or above every pinned version; its `go.mod` is used as is. Dropped in the v0.71.0 merge. |
+| `5d7663669` (proxy part) | Shallow `/health` on the transparent proxy | Upstream #7001 (v0.56) answers `/health` from the health monitor's last check without pinging the backend. Dropped in the v0.71.0 merge. |
+| `ab1b5b667`, `fccda6842`, `854448185` (guard) | `listenStreamGuardMiddleware`: 403 for a GET listen stream of another identity's session | Upstream's session ownership middleware rejects a foreign caller on every route, GET included, with 404. Dropped after the v0.71.0 merge. |

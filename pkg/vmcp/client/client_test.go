@@ -22,6 +22,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1170,6 +1171,171 @@ func TestResolveAuthStrategy(t *testing.T) {
 	}
 }
 
+func TestHTTPBackendClient_DelegatedCredentialErrors(t *testing.T) {
+	t.Parallel()
+
+	// Authentication fails before any network I/O. The port and workload name
+	// can both trigger mcpcompat's string-based transport error classification.
+	target := &vmcp.BackendTarget{
+		BaseURL: "http://backend.example:8401/mcp", WorkloadID: "legacy-x", WorkloadName: "legacy-x",
+		TransportType: "streamable-http",
+	}
+	operations := map[string]func(context.Context, vmcp.BackendClient) error{
+		"ListCapabilities": func(ctx context.Context, c vmcp.BackendClient) error {
+			_, err := c.ListCapabilities(ctx, target)
+			return err
+		},
+		"CallTool": func(ctx context.Context, c vmcp.BackendClient) error {
+			_, err := c.CallTool(ctx, target, "fetch", nil, nil, nil)
+			return err
+		},
+		"ReadResource": func(ctx context.Context, c vmcp.BackendClient) error {
+			_, err := c.ReadResource(ctx, target, "file://doc")
+			return err
+		},
+		"GetPrompt": func(ctx context.Context, c vmcp.BackendClient) error {
+			_, err := c.GetPrompt(ctx, target, "review", nil)
+			return err
+		},
+		"Complete": func(ctx context.Context, c vmcp.BackendClient) error {
+			ref := vmcp.CompletionRef{Type: vmcp.CompletionRefTypePrompt, Name: "review"}
+			_, err := c.Complete(ctx, target, ref, "arg", "", nil)
+			return err
+		},
+	}
+	for name, want := range delegatedCredentialTestErrors() {
+		for _, rev := range []mcpparser.Revision{mcpparser.RevisionLegacy, mcpparser.RevisionModern} {
+			for op, call := range operations {
+				t.Run(name+"/"+rev.String()+"/"+op, func(t *testing.T) {
+					t.Parallel()
+					h := newDelegatedFailureClient(t, want)
+					h.setRevision(target.WorkloadID, rev)
+
+					assertBareDelegatedCredentialError(t, call(t.Context(), h), want, target.BaseURL, target.WorkloadID)
+				})
+			}
+		}
+		t.Run(name+"/uncached probe", func(t *testing.T) {
+			t.Parallel()
+			strategy := authmocks.NewMockStrategy(gomock.NewController(t))
+			strategy.EXPECT().Name().Return(authtypes.StrategyTypeUnauthenticated).AnyTimes()
+			strategy.EXPECT().Validate(gomock.Any()).Return(nil).AnyTimes()
+			// A failed probe must return without another Authenticate on the Legacy path.
+			strategy.EXPECT().Authenticate(gomock.Any(), gomock.Any(), gomock.Any()).Return(want).Times(1)
+			registry := auth.NewDefaultOutgoingAuthRegistry()
+			require.NoError(t, registry.RegisterStrategy(authtypes.StrategyTypeUnauthenticated, strategy))
+			backend, err := NewHTTPBackendClient(registry)
+			require.NoError(t, err)
+
+			assertBareDelegatedCredentialError(t, operations["CallTool"](t.Context(), backend), want, target.BaseURL, target.WorkloadID)
+		})
+	}
+}
+
+func TestWrapBackendError_DelegatedCredentialsTakePriority(t *testing.T) {
+	t.Parallel()
+
+	const endpoint = "http://backend.example:8401/mcp"
+	const workload = "legacy-x"
+	for name, want := range delegatedCredentialTestErrors() {
+		for _, transportErr := range []error{transport.ErrUnauthorized, transport.ErrLegacySSEServer} {
+			t.Run(name+"/"+transportErr.Error(), func(t *testing.T) {
+				t.Parallel()
+				wrapped := fmt.Errorf("authentication failed for backend %s: %w", workload, want)
+				err := &url.Error{Op: "Post", URL: endpoint, Err: errors.Join(transportErr, wrapped)}
+				got := wrapBackendError(err, workload, "initialize")
+				assertBareDelegatedCredentialError(t, got, want, endpoint, workload)
+			})
+		}
+	}
+}
+
+// TestDelegatedCredentialErrors_OutrankedChainsSurviveTheClient pins that a
+// chain carrying a delegated credential error together with a URL elicitation
+// answer or an authorization denial reaches the caller with the higher-ranked
+// error intact through wrapBackendError.
+func TestDelegatedCredentialErrors_OutrankedChainsSurviveTheClient(t *testing.T) {
+	t.Parallel()
+
+	elicitation, err := vmcp.NewURLElicitation("github", "https://connect.example.com/github", "Reconnect GitHub")
+	require.NoError(t, err)
+	answer, err := vmcp.NewURLElicitationRequiredError(elicitation)
+	require.NoError(t, err)
+	authReq := authtypes.NewDelegatedAuthRequiredError("github", nil)
+
+	chains := map[string]struct {
+		err    error
+		assert func(t *testing.T, got error)
+	}{
+		"URL elicitation and authorization required": {
+			err: errors.Join(authReq, answer),
+			assert: func(t *testing.T, got error) {
+				t.Helper()
+				gotAnswer, ok := vmcp.URLElicitationFromError(got)
+				require.True(t, ok, "the URL elicitation answer must survive, got %v", got)
+				assert.Same(t, answer, gotAnswer)
+			},
+		},
+		"denial and unavailable": {
+			err: errors.Join(vmcp.ErrAuthorizationFailed, authtypes.ErrDelegatedCredentialUnavailable),
+			assert: func(t *testing.T, got error) {
+				t.Helper()
+				assert.ErrorIs(t, got, vmcp.ErrAuthorizationFailed)
+			},
+		},
+	}
+
+	target := &vmcp.BackendTarget{
+		BaseURL: "http://backend.example:8401/mcp", WorkloadID: "legacy-x", WorkloadName: "legacy-x",
+		TransportType: "streamable-http",
+	}
+	for name, chain := range chains {
+		t.Run(name+"/wrapBackendError", func(t *testing.T) {
+			t.Parallel()
+			wrapped := fmt.Errorf("authentication failed for backend %s: %w", target.WorkloadID, chain.err)
+			err := &url.Error{Op: "Post", URL: target.BaseURL, Err: errors.Join(transport.ErrUnauthorized, wrapped)}
+			got := wrapBackendError(err, target.WorkloadID, "initialize")
+			chain.assert(t, got)
+			assert.NotErrorIs(t, got, vmcp.ErrAuthenticationFailed, "the chain must not be reclassified")
+		})
+	}
+}
+
+// newDelegatedFailureClient returns a backend client whose outgoing auth
+// strategy fails every request with authErr, before any network I/O.
+func newDelegatedFailureClient(t *testing.T, authErr error) *httpBackendClient {
+	t.Helper()
+	strategy := authmocks.NewMockStrategy(gomock.NewController(t))
+	strategy.EXPECT().Name().Return(authtypes.StrategyTypeUnauthenticated).AnyTimes()
+	strategy.EXPECT().Validate(gomock.Any()).Return(nil).AnyTimes()
+	strategy.EXPECT().Authenticate(gomock.Any(), gomock.Any(), gomock.Any()).Return(authErr).MinTimes(1)
+	registry := auth.NewDefaultOutgoingAuthRegistry()
+	require.NoError(t, registry.RegisterStrategy(authtypes.StrategyTypeUnauthenticated, strategy))
+	backend, err := NewHTTPBackendClient(registry)
+	require.NoError(t, err)
+	return backend.(*httpBackendClient)
+}
+
+func delegatedCredentialTestErrors() map[string]error {
+	return map[string]error{
+		"authorization required": authtypes.NewDelegatedAuthRequiredError("github", errors.New("private cause")),
+		"unavailable":            authtypes.ErrDelegatedCredentialUnavailable,
+	}
+}
+
+func assertBareDelegatedCredentialError(t *testing.T, got, want error, endpoint, workload string) {
+	t.Helper()
+
+	require.ErrorIs(t, got, want)
+	assert.Same(t, want, got)
+	assert.Error(t, got)
+	assert.NotErrorIs(t, got, vmcp.ErrAuthenticationFailed)
+	assert.NotErrorIs(t, got, vmcp.ErrBackendUnavailable)
+	assert.NotContains(t, got.Error(), endpoint)
+	assert.NotContains(t, got.Error(), workload)
+	assert.NotContains(t, got.Error(), "private cause")
+}
+
 // TestWrapBackendError verifies that wrapBackendError maps mcp-go transport sentinel
 // errors to the correct vmcp sentinel errors for downstream health monitoring.
 func TestWrapBackendError(t *testing.T) {
@@ -1789,6 +1955,261 @@ func TestListCapabilities_MethodNotFoundResourceTemplates(t *testing.T) {
 	assert.Empty(t, caps.ResourceTemplates, "templates must degrade to an empty list")
 	require.Len(t, caps.Resources, 1, "the backend's concrete resources must still aggregate")
 	assert.Equal(t, "file:///readme.txt", caps.Resources[0].URI)
+}
+
+// TestListCapabilities_MethodNotFoundResources verifies that a backend which
+// advertises the resources capability but answers resources/list with JSON-RPC
+// -32601 (method not found) degrades to an empty resource list instead of
+// dropping its entire capability set — its tools still aggregate.
+// This mirrors the existing tolerance in the session-init path
+// (queryBackendResources in mcp_session.go) and fixes the health-check path
+// that was missing this tolerance (#6339).
+func TestListCapabilities_MethodNotFoundResources(t *testing.T) {
+	t.Parallel()
+
+	mcpServer := mcpserver.NewMCPServer("tools-and-resources-backend", "1.0.0",
+		mcpserver.WithResourceCapabilities(true, false),
+	)
+	mcpServer.AddTool(
+		mcp.Tool{Name: "my-tool", Description: "a test tool"},
+		func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("ok")}}, nil
+		},
+	)
+
+	// resources/list is not implemented: answer it with a JSON-RPC
+	// -32601 (method not found) while delegating everything else to the server.
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rawMessage, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Failed to read request", http.StatusBadRequest)
+			return
+		}
+		defer r.Body.Close()
+
+		w.Header().Set("Content-Type", "application/json")
+		var probe struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(rawMessage, &probe); err == nil && probe.Method == "resources/list" {
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      probe.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			}
+			respBytes, _ := json.Marshal(resp)
+			_, _ = w.Write(respBytes)
+			return
+		}
+
+		response := mcpServer.HandleMessage(r.Context(), rawMessage)
+		responseBytes, err := json.Marshal(response)
+		if err != nil {
+			http.Error(w, "Failed to marshal response", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(responseBytes)
+	})
+
+	server := httptest.NewServer(httpHandler)
+	defer server.Close()
+
+	registry := auth.NewDefaultOutgoingAuthRegistry()
+	require.NoError(t, registry.RegisterStrategy("unauthenticated", &strategies.UnauthenticatedStrategy{}))
+
+	backendClient, err := NewHTTPBackendClient(registry)
+	require.NoError(t, err)
+
+	target := &vmcp.BackendTarget{
+		WorkloadID:    "tools-and-resources-backend",
+		WorkloadName:  "Tools And Resources Backend",
+		BaseURL:       server.URL,
+		TransportType: "streamable-http",
+	}
+
+	caps, err := backendClient.ListCapabilities(t.Context(), target)
+	require.NoError(t, err, "a -32601 on resources/list must not drop the backend")
+	require.NotNil(t, caps)
+
+	assert.Empty(t, caps.Resources, "resources must degrade to an empty list")
+	require.Len(t, caps.Tools, 1, "the backend's tools must still aggregate")
+	assert.Equal(t, "my-tool", caps.Tools[0].Name)
+}
+
+// TestListCapabilities_MethodNotFoundPrompts verifies that a backend which
+// advertises the prompts capability but answers prompts/list with JSON-RPC
+// -32601 (method not found) degrades to an empty prompt list instead of
+// dropping its entire capability set — its tools still aggregate.
+func TestListCapabilities_MethodNotFoundPrompts(t *testing.T) {
+	t.Parallel()
+
+	mcpServer := mcpserver.NewMCPServer("tools-and-prompts-backend", "1.0.0",
+		mcpserver.WithPromptCapabilities(true),
+	)
+	mcpServer.AddTool(
+		mcp.Tool{Name: "my-tool", Description: "a test tool"},
+		func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("ok")}}, nil
+		},
+	)
+
+	// prompts/list is not implemented: answer it with a JSON-RPC
+	// -32601 (method not found) while delegating everything else to the server.
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rawMessage, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Failed to read request", http.StatusBadRequest)
+			return
+		}
+		defer r.Body.Close()
+
+		w.Header().Set("Content-Type", "application/json")
+		var probe struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(rawMessage, &probe); err == nil && probe.Method == "prompts/list" {
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      probe.ID,
+				"error":   map[string]any{"code": -32601, "message": "method not found"},
+			}
+			respBytes, _ := json.Marshal(resp)
+			_, _ = w.Write(respBytes)
+			return
+		}
+
+		response := mcpServer.HandleMessage(r.Context(), rawMessage)
+		responseBytes, err := json.Marshal(response)
+		if err != nil {
+			http.Error(w, "Failed to marshal response", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(responseBytes)
+	})
+
+	server := httptest.NewServer(httpHandler)
+	defer server.Close()
+
+	registry := auth.NewDefaultOutgoingAuthRegistry()
+	require.NoError(t, registry.RegisterStrategy("unauthenticated", &strategies.UnauthenticatedStrategy{}))
+
+	backendClient, err := NewHTTPBackendClient(registry)
+	require.NoError(t, err)
+
+	target := &vmcp.BackendTarget{
+		WorkloadID:    "tools-and-prompts-backend",
+		WorkloadName:  "Tools And Prompts Backend",
+		BaseURL:       server.URL,
+		TransportType: "streamable-http",
+	}
+
+	caps, err := backendClient.ListCapabilities(t.Context(), target)
+	require.NoError(t, err, "a -32601 on prompts/list must not drop the backend")
+	require.NotNil(t, caps)
+
+	assert.Empty(t, caps.Prompts, "prompts must degrade to an empty list")
+	require.Len(t, caps.Tools, 1, "the backend's tools must still aggregate")
+	assert.Equal(t, "my-tool", caps.Tools[0].Name)
+}
+
+// TestListCapabilities_ToolsOnlyBackendSkipsUnadvertisedSurfaces is a regression
+// test for #6339. A tools-only backend (no resources or prompts capability
+// advertised in its initialize response) must not have resources/list or
+// prompts/list called at all. This verifies that the ListCapabilities path
+// consults the serverCapabilities before probing optional surfaces.
+func TestListCapabilities_ToolsOnlyBackendSkipsUnadvertisedSurfaces(t *testing.T) {
+	t.Parallel()
+
+	var resourcesListCalls atomic.Int32
+	var promptsListCalls atomic.Int32
+
+	// A tools-only server: no resources or prompts capability advertised.
+	mcpServer := mcpserver.NewMCPServer("tools-only-backend", "1.0.0")
+	mcpServer.AddTool(
+		mcp.Tool{Name: "my-tool", Description: "a test tool"},
+		func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("ok")}}, nil
+		},
+	)
+
+	httpHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		rawMessage, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "Failed to read request", http.StatusBadRequest)
+			return
+		}
+		defer r.Body.Close()
+
+		w.Header().Set("Content-Type", "application/json")
+		var probe struct {
+			ID     any    `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(rawMessage, &probe); err == nil {
+			switch probe.Method {
+			case "resources/list", "resources/templates/list":
+				resourcesListCalls.Add(1)
+			case "prompts/list":
+				promptsListCalls.Add(1)
+			}
+		}
+
+		response := mcpServer.HandleMessage(r.Context(), rawMessage)
+		responseBytes, err := json.Marshal(response)
+		if err != nil {
+			http.Error(w, "Failed to marshal response", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(responseBytes)
+	})
+
+	server := httptest.NewServer(httpHandler)
+	defer server.Close()
+
+	registry := auth.NewDefaultOutgoingAuthRegistry()
+	require.NoError(t, registry.RegisterStrategy("unauthenticated", &strategies.UnauthenticatedStrategy{}))
+
+	backendClient, err := NewHTTPBackendClient(registry)
+	require.NoError(t, err)
+
+	target := &vmcp.BackendTarget{
+		WorkloadID:    "tools-only-backend",
+		WorkloadName:  "Tools Only Backend",
+		BaseURL:       server.URL,
+		TransportType: "streamable-http",
+	}
+
+	caps, err := backendClient.ListCapabilities(t.Context(), target)
+	require.NoError(t, err, "tools-only backend must not fail ListCapabilities")
+	require.NotNil(t, caps)
+
+	// The backend's tools must aggregate normally.
+	require.Len(t, caps.Tools, 1, "the backend's tools must aggregate")
+	assert.Equal(t, "my-tool", caps.Tools[0].Name)
+
+	// Unadvertised surfaces must not have been probed.
+	assert.Zero(t, resourcesListCalls.Load(),
+		"resources/list must not be called when backend does not advertise resources capability")
+	assert.Zero(t, promptsListCalls.Load(),
+		"prompts/list must not be called when backend does not advertise prompts capability")
+
+	// Resources and prompts must be empty.
+	assert.Empty(t, caps.Resources)
+	assert.Empty(t, caps.Prompts)
 }
 
 // TestDefaultClientFactory_SSEForwarding verifies the SSE transport gets the

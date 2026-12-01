@@ -10,10 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
+	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 
 	"golang.org/x/exp/jsonrpc2"
 )
@@ -42,7 +41,8 @@ type ParsedMCPRequest struct {
 	// such as progress tokens, trace IDs, or custom namespaced metadata
 	Meta map[string]interface{}
 	// MCPMethodHeader is the value of the Modern (stateless MCP) "Mcp-Method"
-	// request header, if present. Mandatory on every Modern POST per the draft spec.
+	// request header, if present. Mandatory on every Modern POST per the final
+	// 2026-07-28 MCP specification.
 	MCPMethodHeader string
 	// MCPNameHeader is the raw, as-received value of the Modern (stateless MCP)
 	// "Mcp-Name" request header, if present. Required for tools/call,
@@ -70,7 +70,7 @@ type ParsedMCPRequest struct {
 // middleware (authorization, audit, etc.).
 //
 // The middleware:
-// 1. Checks if the request should be parsed (POST with JSON content, on any path)
+// 1. Checks if the request should be parsed (every POST in an MCP chain, on any path)
 // 2. Reads and parses the JSON-RPC message
 // 3. Extracts method, parameters, and resource information
 // 4. Stores the parsed data in request context
@@ -95,6 +95,20 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 
 		// Check if we should parse this request
 		if !shouldParseMCPRequest(r) {
+			// Only a POST body is parsed as an MCP message. Rather than forward a
+			// body the chain has not inspected, reject any non-POST request that
+			// carries one. A bodyless GET (SSE stream), DELETE (session
+			// termination) or OPTIONS (CORS preflight) passes through unchanged;
+			// the method itself may be legitimate, so this is a 400 for the
+			// unexpected body, not a 405. Method-specific 405/Allow responses are
+			// left to the transport handlers, which know the methods their
+			// endpoint serves. Method names are case-sensitive (RFC 9110 §9.1).
+			if requestCarriesBody(r) {
+				slog.WarnContext(r.Context(), "rejected request body on a non-POST method",
+					"method", r.Method)
+				http.Error(w, "request body is only accepted on POST", http.StatusBadRequest)
+				return
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -102,27 +116,39 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 		// Read the request body
 		bodyBytes, err := io.ReadAll(r.Body)
 		if err != nil {
-			// If we can't read the body, let the next handler deal with it
-			next.ServeHTTP(w, r)
+			writeBodyReadError(w, err)
 			return
 		}
 
-		// Restore the request body for downstream handlers
-		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-		// Reject JSON-RPC batches before any downstream middleware or the
-		// transport proxy's batch executor can act on them. Batching was
-		// removed in MCP revision 2025-06-18; ToolHive serves only 2025-11-25
-		// and 2026-07-28. Authz, audit, and tool filtering each inspect a
-		// single parsed request per call, so a batch reaching the backend would
-		// smuggle every nested call past those controls (see #5745).
-		if IsBatchRequest(bodyBytes) {
-			WriteBatchUnsupportedError(w)
+		msg, err := DecodeMessage(bodyBytes)
+		if err != nil {
+			WriteClassificationError(w, nil, err)
 			return
 		}
 
-		// Parse the MCP request and store in context
-		parsedRequest := parseMCPRequest(bodyBytes)
+		// Consumers must see the same JSON accepted by DecodeMessage. In
+		// particular, a BOM cannot be embedded in a webhook's json.RawMessage.
+		bodyBytes = bytes.TrimPrefix(bodyBytes, UTF8BOM)
+		r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+		r.ContentLength = int64(len(bodyBytes))
+		if r.GetBody != nil {
+			r.GetBody = func() (io.ReadCloser, error) {
+				return io.NopCloser(bytes.NewReader(bodyBytes)), nil
+			}
+		}
+
+		// Responses remain transport-owned and do not populate request context.
+		// Fork: an admitted client reply is marked separately (see
+		// IsAdmittedClientResponse) so authz can pass it to the transport.
+		parsedRequest, err := parsedMCPMessage(msg)
+		if err != nil {
+			WriteClassificationError(w, nil, err)
+			return
+		}
+		if parsedRequest.IsClientResponse() {
+			r = r.WithContext(context.WithValue(r.Context(), clientResponseContextKey{}, true))
+			parsedRequest = nil
+		}
 		if parsedRequest != nil {
 			parsedRequest.MCPMethodHeader = r.Header.Get("Mcp-Method")
 			parsedRequest.MCPNameHeader = r.Header.Get("Mcp-Name")
@@ -146,7 +172,8 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 // ParsingMiddleware deliberately parses only once, so any middleware that
 // replaces r.Body MUST call this or downstream consumers (authorization,
 // audit, telemetry) will decide on the bytes that arrived rather than the
-// bytes the backend executes.
+// bytes the backend executes. Replacement bodies must satisfy the same message
+// admission checks enforced by ParsingMiddleware and must be requests.
 //
 // On error, the returned request is nil and must not be passed downstream:
 // the caller is responsible for terminating the request (e.g. writing an
@@ -160,15 +187,15 @@ func ParsingMiddleware(next http.Handler) http.Handler {
 // The caller must also refresh r.ContentLength when it replaces r.Body, or the
 // reverse proxy will reject the forwarded request.
 func RepublishParsedMCPRequest(r *http.Request, body []byte) (*http.Request, error) {
-	// Batch-reject before parsing, using the same guard ParsingMiddleware uses,
-	// so a mutation can never smuggle a batch past authz/audit by rewriting a
-	// single request into an array (see IsBatchRequest's doc comment).
-	if IsBatchRequest(body) {
-		return nil, &BatchUnsupportedError{}
+	msg, err := DecodeMessage(body)
+	if err != nil {
+		return nil, err
 	}
-
-	parsed := parseMCPRequest(body)
-	if parsed == nil {
+	parsed, err := parsedMCPMessage(msg)
+	if err != nil {
+		return nil, err
+	}
+	if parsed == nil || !parsed.IsRequest {
 		return nil, errors.New("republished body is not a valid JSON-RPC request")
 	}
 	parsed.MCPMethodHeader = r.Header.Get("Mcp-Method")
@@ -214,14 +241,20 @@ func ParsedRequestHolderFromContext(ctx context.Context) (*ParsedRequestHolder, 
 // authzDenialMarkerContextKey is the context key for AuthzDenialMarker.
 type authzDenialMarkerContextKey struct{}
 
-// AuthzDenialMarker is a mutable carrier that lets the authorization
-// middleware (pkg/authz), which runs INSIDE the audit middleware, flag a
-// request it refused before message-level authorization could run, such as a
-// non-JSON POST carrying a smuggled JSON-RPC body. It follows the same
-// propagation pattern as ParsedRequestHolder: the audit wrapper injects an
-// empty marker via WithAuthzDenialMarker, the inner middleware fills it, and
-// the wrapper reads it back after the inner chain returns so the refusal is
-// audited as a denial rather than a generic 400 failure. The type lives in
+// AuthzDenialMarker is a mutable carrier that lets a check running INSIDE the
+// audit middleware flag a request it refused, so the audit middleware records
+// it as a denial. Two checks write it:
+//   - the authorization middleware (pkg/authz), for a request it refuses with
+//     400 before message-level authorization could run, such as a client
+//     response or a POST reaching authz without parsing middleware; without
+//     the marker that 400 would be audited as a generic failure;
+//   - the vMCP's call binding (pkg/vmcp/server), for a request it refuses
+//     after parsing with 401 or 403; it also sets Reason.
+//
+// It follows the same propagation pattern as ParsedRequestHolder: the audit
+// wrapper injects an empty marker via WithAuthzDenialMarker, the inner
+// middleware fills it, and the wrapper reads it back after the inner chain
+// returns (or, for a stream open, when the response starts). The type lives in
 // this package because pkg/authz already depends on pkg/audit transitively,
 // so the carrier cannot live in either of those two packages.
 //
@@ -229,6 +262,10 @@ type authzDenialMarkerContextKey struct{}
 // request goroutine, so no synchronization is needed.
 type AuthzDenialMarker struct {
 	Denied bool
+	// Reason optionally names why the request was refused, as a fixed string
+	// that carries no request data. The audit middleware records it as
+	// denial_reason.
+	Reason string
 }
 
 // WithAuthzDenialMarker returns a new context carrying the given marker.
@@ -241,19 +278,6 @@ func WithAuthzDenialMarker(ctx context.Context, marker *AuthzDenialMarker) conte
 func AuthzDenialMarkerFromContext(ctx context.Context) (*AuthzDenialMarker, bool) {
 	marker, ok := ctx.Value(authzDenialMarkerContextKey{}).(*AuthzDenialMarker)
 	return marker, ok && marker != nil
-}
-
-// RequestHasJSONContentType reports whether r declares an application/json
-// Content-Type. Media types are case-insensitive per RFC 9110 8.3.1, so the
-// header is parsed with mime.ParseMediaType and compared with EqualFold; the
-// case-sensitive prefix match this replaces also wrongly accepted longer
-// types such as "application/jsonx".
-func RequestHasJSONContentType(r *http.Request) bool {
-	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil {
-		return false
-	}
-	return strings.EqualFold(mediaType, "application/json")
 }
 
 // GetParsedMCPRequest retrieves the parsed MCP request from the request context.
@@ -270,99 +294,114 @@ func GetParsedMCPRequest(ctx context.Context) *ParsedMCPRequest {
 // Deliberately path-agnostic. There is no fixed MCP endpoint path: the
 // streamable transport's path is server-chosen, and in 2024-11-05 HTTP+SSE the
 // server names its own message endpoint in the `endpoint` event, which
-// ToolHive's proxies forward as given. So any JSON POST on any path may carry an
-// MCP message. A path test here is a parsing gap that becomes an authorization
-// gap downstream, because pkg/authz decides what to authorize from what this
-// function chose to parse — see GHSA-h4mf-84xq-q2fc.
+// ToolHive's proxies forward as given. Any POST may carry an MCP message,
+// regardless of Content-Type (not mandated by all supported MCP revisions).
+// Path or media-type gates would bypass downstream request-level controls.
+// ParsingMiddleware rejects a body sent with any other method instead of
+// forwarding it unparsed (see requestCarriesBody).
 func shouldParseMCPRequest(r *http.Request) bool {
-	// Only parse POST requests with JSON content type.
-	return r.Method == http.MethodPost && RequestHasJSONContentType(r)
+	return r.Method == http.MethodPost
 }
 
-// parseMCPRequest parses the JSON-RPC message and extracts MCP-specific information.
-// Client responses are also captured so downstream middleware can distinguish them
-// from malformed requests and let the streamable HTTP handler process them.
-func parseMCPRequest(bodyBytes []byte) *ParsedMCPRequest {
-	bodyBytes = bytes.TrimPrefix(bodyBytes, UTF8BOM)
-	if len(bodyBytes) == 0 {
-		return nil
+// requestCarriesBody reports whether r has a non-empty body. When the length
+// is unknown (chunked) it reads one byte and puts it back, so the body
+// forwarded downstream is unchanged. A read error other than EOF counts as a
+// body: the request is rejected rather than forwarded unexamined.
+func requestCarriesBody(r *http.Request) bool {
+	if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
+		return false
+	}
+	if r.ContentLength > 0 {
+		return true
+	}
+	var first [1]byte
+	n, err := io.ReadFull(r.Body, first[:])
+	if n > 0 {
+		r.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(first[:n]), r.Body), r.Body}
+		return true
+	}
+	return !errors.Is(err, io.EOF)
+}
+
+// parsedMCPMessage turns an admitted message into a ParsedMCPRequest. Request
+// params that do not decode fail closed with a CodedError rather than yielding
+// an empty resource ID.
+//
+// Fork: a client reply to a server-initiated request (elicitation, sampling,
+// roots) is also published, with IsRequest false and no Method, so the
+// authorization and webhook middleware can let it through to the transport
+// instead of answering 400. DecodeMessage has already admitted the envelope:
+// a *jsonrpc2.Response here has no "method" member, exactly one of "result"
+// or "error", and no duplicate or aliased members, so a request can never
+// reach the transport while classified as a reply.
+func parsedMCPMessage(msg jsonrpc2.Message) (*ParsedMCPRequest, error) {
+	req, ok := msg.(*jsonrpc2.Request)
+	if !ok {
+		resp, isResponse := msg.(*jsonrpc2.Response)
+		if !isResponse {
+			return nil, nil
+		}
+		var id interface{}
+		if resp.ID.IsValid() {
+			id = resp.ID.Raw()
+		}
+		return &ParsedMCPRequest{ID: id, IsRequest: false, IsBatch: false}, nil
 	}
 
-	// Try to parse as JSON-RPC message
-	msg, err := jsonrpc2.DecodeMessage(bodyBytes)
+	// Extract resource ID, arguments, and meta based on the method
+	resourceID, arguments, meta, err := extractResourceAndArguments(req.Method, req.Params)
 	if err != nil {
-		return nil
+		// The decode error text can quote the offending literal, so log a fixed reason only.
+		slog.Warn("rejected invalid MCP JSON-RPC message", "reason", "undecodable_params")
+		return nil, newUndecodableParams(req.ID)
+	}
+	clientInfo, protocolVersion := extractModernMeta(meta)
+
+	// Determine the ID - will be nil for notifications
+	var id interface{}
+	if req.ID.IsValid() {
+		id = req.ID.Raw()
 	}
 
-	switch msg := msg.(type) {
-	case *jsonrpc2.Request:
-		// Extract resource ID, arguments, and meta based on the method
-		resourceID, arguments, meta := extractResourceAndArguments(msg.Method, msg.Params)
-		clientInfo, protocolVersion := extractModernMeta(meta)
+	return &ParsedMCPRequest{
+		Method:          req.Method,
+		ID:              id,
+		Params:          req.Params,
+		ResourceID:      resourceID,
+		Arguments:       arguments,
+		Meta:            meta,
+		ClientInfo:      clientInfo,
+		ProtocolVersion: protocolVersion,
+		IsRequest:       true,
+		// Batches are rejected in ParsingMiddleware before reaching here, so a
+		// parsed request is always a single, non-batch message.
+		IsBatch: false,
+	}, nil
+}
 
-		// Determine the ID - will be nil for notifications
-		var id interface{}
-		if msg.ID.IsValid() {
-			id = msg.ID.Raw()
-		}
+// clientResponseContextKey marks a request whose body ParsingMiddleware admitted
+// as a client JSON-RPC reply. DocPlanner fork.
+type clientResponseContextKey struct{}
 
-		return &ParsedMCPRequest{
-			Method:          msg.Method,
-			ID:              id,
-			Params:          msg.Params,
-			ResourceID:      resourceID,
-			Arguments:       arguments,
-			Meta:            meta,
-			ClientInfo:      clientInfo,
-			ProtocolVersion: protocolVersion,
-			IsRequest:       true,
-			// Batches are rejected in ParsingMiddleware before reaching here, so a
-			// parsed request is always a single, non-batch message.
-			IsBatch: false,
-		}
-	case *jsonrpc2.Response:
-		// A client reply to a server-initiated request: no "method" member at all and
-		// a "result" or "error". Anything else (a request whose method was removed or
-		// duplicated) is not parsed, so it can never skip authorization as a reply.
-		if !isClientResponse(bodyBytes) {
-			return nil
-		}
-		var id interface{}
-		if msg.ID.IsValid() {
-			id = msg.ID.Raw()
-		}
-
-		return &ParsedMCPRequest{
-			ID:        id,
-			IsRequest: false,
-			IsBatch:   false,
-		}
-	default:
-		return nil
-	}
+// IsAdmittedClientResponse reports whether ParsingMiddleware admitted the body of
+// the request in ctx as a client reply to a server-initiated request
+// (elicitation, sampling, roots). GetParsedMCPRequest stays nil for such a
+// request, as upstream expects. DocPlanner fork.
+func IsAdmittedClientResponse(ctx context.Context) bool {
+	marked, _ := ctx.Value(clientResponseContextKey{}).(bool)
+	return marked
 }
 
 // IsClientResponse reports whether p is a client reply to a server-initiated
-// request (see isClientResponse); such a message is not an authorization subject.
+// request (see parsedMCPMessage); such a message is not an authorization subject.
+// DocPlanner fork.
 func (p *ParsedMCPRequest) IsClientResponse() bool {
 	return p != nil && !p.IsRequest && p.Method == ""
 }
 
-// isClientResponse reports whether body is a JSON object with a "result" or "error"
-// member and no "method" member.
-func isClientResponse(body []byte) bool {
-	var members map[string]json.RawMessage
-	if err := json.Unmarshal(body, &members); err != nil {
-		return false
-	}
-	_, hasMethod := members["method"]
-	_, hasResult := members["result"]
-	_, hasError := members["error"]
-	return !hasMethod && (hasResult || hasError)
-}
-
-// extractResourceAndArguments extracts the resource ID, arguments, and _meta field from the JSON-RPC params
-// based on the MCP method type.
 // methodHandler defines a function type for handling specific MCP methods
 type methodHandler func(map[string]interface{}) (string, map[string]interface{})
 
@@ -408,20 +447,24 @@ var staticResourceIDs = map[string]string{
 	"server/discover":                      "discover",
 }
 
-func extractResourceAndArguments(method string, params json.RawMessage) (string, map[string]interface{}, map[string]interface{}) {
+// extractResourceAndArguments extracts the resource ID, arguments, and _meta field from the JSON-RPC params
+// based on the MCP method type. It returns an error if params do not decode as an object.
+func extractResourceAndArguments(
+	method string, params json.RawMessage,
+) (string, map[string]interface{}, map[string]interface{}, error) {
 	if params == nil {
-		return getStaticResourceID(method), nil, nil
+		return getStaticResourceID(method), nil, nil, nil
 	}
 
-	var paramsMap map[string]interface{}
-	if err := json.Unmarshal(params, &paramsMap); err != nil {
-		return getStaticResourceID(method), nil, nil
+	paramsMap, err := decodeParams(params)
+	if err != nil {
+		return "", nil, nil, err
 	}
 
 	meta := metaFromParamsMap(paramsMap)
 
 	resourceID, arguments := processMethodWithHandler(method, paramsMap)
-	return resourceID, arguments, meta
+	return resourceID, arguments, meta, nil
 }
 
 // extractModernMeta surfaces the Modern (stateless MCP) clientInfo and
@@ -667,43 +710,6 @@ func GetMCPMethod(ctx context.Context) string {
 func GetMCPResourceID(ctx context.Context) string {
 	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
 		return parsed.ResourceID
-	}
-	return ""
-}
-
-// GetMCPArguments is a convenience function to get the MCP arguments from the context.
-func GetMCPArguments(ctx context.Context) map[string]interface{} {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.Arguments
-	}
-	return nil
-}
-
-// GetMCPMeta is a convenience function to get the MCP _meta field from the context.
-// Returns nil if no parsed request is available or if _meta field is not present.
-func GetMCPMeta(ctx context.Context) map[string]interface{} {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.Meta
-	}
-	return nil
-}
-
-// GetMCPClientInfo is a convenience function to get the Modern (stateless MCP)
-// per-request clientInfo from the context.
-// Returns nil if no parsed request is available or clientInfo is not present.
-func GetMCPClientInfo(ctx context.Context) map[string]interface{} {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.ClientInfo
-	}
-	return nil
-}
-
-// GetMCPProtocolVersion is a convenience function to get the Modern (stateless
-// MCP) per-request protocol version from the context.
-// Returns "" if no parsed request is available or protocolVersion is not present.
-func GetMCPProtocolVersion(ctx context.Context) string {
-	if parsed := GetParsedMCPRequest(ctx); parsed != nil {
-		return parsed.ProtocolVersion
 	}
 	return ""
 }

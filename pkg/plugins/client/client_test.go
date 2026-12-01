@@ -25,10 +25,15 @@ import (
 	"github.com/stacklok/toolhive/pkg/skills/identitytoken"
 )
 
-// newTestClient returns a *Client pointed at the given test server.
-func newTestClient(t *testing.T, srv *httptest.Server) *Client {
+// newTestClient returns a *Client pointed at the given test server. It uses the
+// server's own transport instead of http.DefaultTransport: httptest.Server.Close
+// calls CloseIdleConnections on the default transport, which would break a
+// connection that a parallel subtest is reusing.
+func newTestClient(t *testing.T, srv *httptest.Server, opts ...Option) *Client {
 	t.Helper()
-	return NewClient(srv.URL)
+	hc := srv.Client()
+	hc.Timeout = defaultTimeout
+	return NewClient(srv.URL, append([]Option{WithHTTPClient(hc)}, opts...)...)
 }
 
 func TestList(t *testing.T) {
@@ -572,7 +577,7 @@ func TestPush(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
-			c := NewClient(srv.URL, WithKeySigningCapability(tt.clientCapability))
+			c := newTestClient(t, srv, WithKeySigningCapability(tt.clientCapability))
 			err := c.Push(t.Context(), tt.opts)
 
 			if tt.wantErr {
@@ -786,7 +791,7 @@ func TestConnectionError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	srv.Close()
 
-	c := NewClient(srv.URL)
+	c := newTestClient(t, srv)
 	_, err := c.List(t.Context(), plugins.ListOptions{})
 
 	require.Error(t, err)
@@ -994,7 +999,7 @@ func TestTimeoutIsReportedAsTimeoutNotUnreachable(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := NewClient(srv.URL, WithTimeout(50*time.Millisecond))
+	c := newTestClient(t, srv, WithTimeout(50*time.Millisecond))
 	_, err := c.List(t.Context(), plugins.ListOptions{})
 
 	require.Error(t, err)
@@ -1036,7 +1041,7 @@ func TestCallerCancellationIsNeitherSentinel(t *testing.T) {
 		cancel()
 	}()
 
-	c := NewClient(srv.URL, WithTimeout(30*time.Second))
+	c := newTestClient(t, srv, WithTimeout(30*time.Second))
 	_, err := c.List(ctx, plugins.ListOptions{})
 
 	require.Error(t, err)
@@ -1157,10 +1162,9 @@ func TestInstallReturnsTrustState(t *testing.T) {
 	}
 }
 
-// TestSyncCarriesAllowUnsigned mirrors TestInstallCarriesAllowUnsigned for
-// the sync/adopt path: a flag that dies at the DTO boundary would silently
-// make every adoption of an install with no stored bundle fail.
-func TestSyncCarriesAllowUnsigned(t *testing.T) {
+// TestSyncCarriesAdoptionTrustOptions pins both explicit adoption decisions
+// at the client DTO boundary.
+func TestSyncCarriesAdoptionTrustOptions(t *testing.T) {
 	t.Parallel()
 
 	var got syncRequest
@@ -1175,9 +1179,11 @@ func TestSyncCarriesAllowUnsigned(t *testing.T) {
 		ProjectRoot:   "/tmp/project",
 		Adopt:         true,
 		AllowUnsigned: true,
+		PublicKey:     "encoded-public-key",
 	})
 	require.NoError(t, err)
 	assert.True(t, got.AllowUnsigned, "allow_unsigned must reach the server")
+	assert.Equal(t, "encoded-public-key", got.PublicKey)
 }
 
 // TestUpgradeCarriesAllowSignerChange pins the upgrade DTO boundary: a flag
@@ -1199,11 +1205,31 @@ func TestUpgradeCarriesAllowSignerChange(t *testing.T) {
 		Names:             []string{"my-plugin"},
 		AllowRefChange:    true,
 		AllowSignerChange: true,
+		PublicKey:         "encoded-public-key",
 	})
 	require.NoError(t, err)
 	assert.True(t, got.AllowSignerChange, "allow_signer_change must reach the server")
 	assert.True(t, got.AllowRefChange)
 	assert.Equal(t, []string{"my-plugin"}, got.Names)
+	assert.Equal(t, "encoded-public-key", got.PublicKey)
+}
+
+func TestUpgradeDecodesTrustUpdateFields(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"outcomes":[{"name":"my-plugin","status":"trust-updated",` +
+			`"trust_anchor_changed":true,"new_resolved_reference":"ghcr.io/new-org/my-plugin:v2"}]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	result, err := newTestClient(t, srv).Upgrade(t.Context(), plugins.UpgradeOptions{ProjectRoot: "/tmp/project"})
+	require.NoError(t, err)
+	require.Len(t, result.Outcomes, 1)
+	assert.Equal(t, plugins.UpgradeStatusTrustUpdated, result.Outcomes[0].Status)
+	assert.True(t, result.Outcomes[0].TrustAnchorChanged)
+	assert.Equal(t, "ghcr.io/new-org/my-plugin:v2", result.Outcomes[0].NewResolvedReference)
 }
 
 // recordingTransport fails the test if any HTTP request is attempted.
@@ -1271,7 +1297,7 @@ func TestPushUnsignedOverRemotePlaintextIsAllowed(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c := NewClient(srv.URL)
+	c := newTestClient(t, srv)
 	require.NoError(t, c.Push(t.Context(), plugins.PushOptions{
 		Reference: "ghcr.io/org/my-plugin:v1.0.0",
 		NoSign:    true,
@@ -1305,7 +1331,7 @@ func TestPushDoesNotFollowRedirectsWithIdentityToken(t *testing.T) {
 	}))
 	t.Cleanup(first.Close)
 
-	c := NewClient(first.URL)
+	c := newTestClient(t, first)
 	err := c.Push(t.Context(), plugins.PushOptions{
 		Reference:     "ghcr.io/org/artifact:v1.0.0",
 		IdentityToken: "a.b.c",
@@ -1339,7 +1365,7 @@ func TestPushDoesNotFollowRedirectsWithKeySigningCapability(t *testing.T) {
 	}))
 	t.Cleanup(first.Close)
 
-	c := NewClient(first.URL, WithKeySigningCapability("protected-discovery-capability"))
+	c := newTestClient(t, first, WithKeySigningCapability("protected-discovery-capability"))
 	err := c.Push(t.Context(), plugins.PushOptions{
 		Reference: "ghcr.io/org/artifact:v1.0.0",
 		Key:       "/home/user/cosign.key",

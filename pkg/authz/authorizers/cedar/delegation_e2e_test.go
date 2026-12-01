@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/stacklok/toolhive/pkg/auth"
-	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/authz/authorizers"
 )
 
@@ -68,7 +68,7 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	require.NoError(t, err)
 
-	pubKey, err := jwk.Import(&privateKey.PublicKey)
+	pubKey, err := jwk.Import[jwk.Key](&privateKey.PublicKey)
 	require.NoError(t, err)
 	require.NoError(t, pubKey.Set(jwk.KeyIDKey, keyID))
 	require.NoError(t, pubKey.Set(jwk.AlgorithmKey, "RS256"))
@@ -170,7 +170,7 @@ func TestDelegatedTokenEndToEnd(t *testing.T) {
 		// authenticate — but they are not evidence about a grant this deployment's
 		// own authorization server minted, and must not reach the fallback.
 		claims := delegatedClaims(foreignIssuer)
-		claims[upstreamtoken.NoUpstreamSessionClaimKey] = true
+		claims[claimnames.NoUpstreamSessionKey] = true
 
 		v := validatorFor(t, foreignIssuer)
 		identity := identityThroughMiddleware(t, v, signToken(t, claims))
