@@ -60,6 +60,8 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 	// Sanitize the name to be a valid Kubernetes resource name
 	name = sanitizeK8sName(name)
 
+	// PermissionProfile is deliberately not exported because the Kubernetes
+	// operator ignores spec.permissionProfile.
 	mcpServer := &v1beta1.MCPServer{
 		TypeMeta: metav1.TypeMeta{
 			APIVersion: "toolhive.stacklok.dev/v1beta1",
@@ -116,16 +118,6 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 		}
 	}
 
-	// Convert permission profile
-	if config.PermissionProfile != nil {
-		// For now, we export permission profiles as inline ConfigMaps would need to be created separately
-		// This is a simplified export - users may need to adjust this
-		mcpServer.Spec.PermissionProfile = &v1beta1.PermissionProfileRef{
-			Type: v1beta1.PermissionProfileTypeBuiltin,
-			Name: "none", // Default to none, user should adjust based on their needs
-		}
-	}
-
 	// Note: OIDC authentication requires a separate MCPOIDCConfig resource
 	// and an oidcConfigRef on the MCPServer. This export does not generate
 	// the MCPOIDCConfig resource — create it manually and reference it.
@@ -161,6 +153,8 @@ func runConfigToMCPServer(config *runner.RunConfig) (*v1beta1.MCPServer, error) 
 	// the MCPTelemetryConfig resource — create it manually and reference it.
 
 	// Note: ToolsFilter is not exported to CRD; use MCPToolConfig resource with toolConfigRef instead
+
+	mcpServer.Spec.Instructions = config.Instructions.DeepCopy()
 
 	return mcpServer, nil
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -329,6 +330,68 @@ func TestParsingMiddlewareRejectsBOMPrefixedAmbiguousJSON(t *testing.T) {
 	assert.False(t, nextCalled)
 }
 
+func TestParsingMiddlewareRejectsBodiesOnNonPOSTMethods(t *testing.T) {
+	t.Parallel()
+
+	const body = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`
+	tests := []struct {
+		name         string
+		method       string
+		body         string
+		chunked      bool // unknown length (Transfer-Encoding: chunked)
+		wantRejected bool
+	}{
+		{name: "GET without body", method: http.MethodGet},
+		{name: "DELETE without body", method: http.MethodDelete},
+		{name: "OPTIONS without body", method: http.MethodOptions},
+		{name: "lower-case post without body", method: "post"},
+		{name: "chunked GET with empty body", method: http.MethodGet, chunked: true},
+		{name: "GET with body", method: http.MethodGet, body: body, wantRejected: true},
+		{name: "DELETE with body", method: http.MethodDelete, body: body, wantRejected: true},
+		{name: "lower-case post with body", method: "post", body: body, wantRejected: true},
+		{name: "mixed-case Post with body", method: "Post", body: body, wantRejected: true},
+		{name: "PUT with body", method: http.MethodPut, body: body, wantRejected: true},
+		{name: "PATCH with body", method: http.MethodPatch, body: body, wantRejected: true},
+		{name: "chunked PUT with body", method: http.MethodPut, body: body, chunked: true, wantRejected: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var nextCalled bool
+			var forwarded []byte
+			next := http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+				nextCalled = true
+				var err error
+				forwarded, err = io.ReadAll(r.Body)
+				require.NoError(t, err)
+			})
+
+			req := httptest.NewRequest(tt.method, "/mcp", nil)
+			if tt.body != "" {
+				req = httptest.NewRequest(tt.method, "/mcp", strings.NewReader(tt.body))
+			}
+			if tt.chunked {
+				req.ContentLength = -1
+				req.Body = io.NopCloser(strings.NewReader(tt.body))
+			}
+			recorder := httptest.NewRecorder()
+
+			ParsingMiddleware(next).ServeHTTP(recorder, req)
+
+			if tt.wantRejected {
+				assert.False(t, nextCalled, "a body on a non-POST method must not reach the next handler")
+				assert.Equal(t, http.StatusBadRequest, recorder.Code)
+				return
+			}
+			assert.True(t, nextCalled)
+			assert.Equal(t, http.StatusOK, recorder.Code)
+			assert.Empty(t, forwarded)
+		})
+	}
+}
+
 func TestParsingMiddlewarePreservesValidBody(t *testing.T) {
 	t.Parallel()
 
@@ -347,13 +410,49 @@ func TestParsingMiddlewarePreservesValidBody(t *testing.T) {
 	assert.Equal(t, []byte(body), forwarded)
 }
 
+func TestParsedMCPMessage_UndecodableParamsFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		id     jsonrpc2.ID
+		wantID any
+		params string
+	}{
+		{name: "exponent beyond float64", id: jsonrpc2.Int64ID(1), wantID: int64(1), params: `{"name":"echo","arguments":{"x":1e1000}}`},
+		{name: "huge integer literal", id: jsonrpc2.StringID("req-1"), wantID: "req-1", params: `{"name":"echo","arguments":{"x":` + strings.Repeat("9", 400) + `}}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			msg := &jsonrpc2.Request{
+				ID:     tt.id,
+				Method: "tools/call",
+				Params: json.RawMessage(tt.params),
+			}
+
+			parsed, err := parsedMCPMessage(msg)
+
+			assert.Nil(t, parsed)
+			var coded CodedError
+			require.ErrorAs(t, err, &coded)
+			assert.Equal(t, CodeInvalidRequest, coded.Code())
+			var withID interface{ RequestID() any }
+			require.ErrorAs(t, err, &withID)
+			assert.Equal(t, tt.wantID, withID.RequestID())
+		})
+	}
+}
+
 func TestParsedMCPMessage_LeadingBOM(t *testing.T) {
 	t.Parallel()
 
 	msg, err := DecodeMessage([]byte("\xEF\xBB\xBF" +
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"weather"}}`))
 	require.NoError(t, err)
-	parsed := parsedMCPMessage(msg)
+	parsed, err := parsedMCPMessage(msg)
+	require.NoError(t, err)
 
 	require.NotNil(t, parsed)
 	assert.Equal(t, "tools/call", parsed.Method)
@@ -1079,7 +1178,8 @@ func TestExtractResourceAndArguments(t *testing.T) {
 				params = json.RawMessage(tt.params)
 			}
 
-			resourceID, arguments, meta := extractResourceAndArguments(tt.method, params)
+			resourceID, arguments, meta, err := extractResourceAndArguments(tt.method, params)
+			require.NoError(t, err)
 
 			assert.Equal(t, tt.expectedResourceID, resourceID)
 			if tt.expectedArguments == nil {
@@ -1118,27 +1218,10 @@ func TestConvenienceFunctions(t *testing.T) {
 	resourceID := GetMCPResourceID(ctx)
 	assert.Equal(t, "weather", resourceID)
 
-	// Test GetMCPArguments
-	arguments := GetMCPArguments(ctx)
-	expected := map[string]interface{}{
-		"location": "NYC",
-	}
-	assert.Equal(t, expected, arguments)
-
-	// Test GetMCPMeta
-	meta := GetMCPMeta(ctx)
-	expectedMeta := map[string]interface{}{
-		"progressToken": "abc123",
-		"traceparent":   "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-	}
-	assert.Equal(t, expectedMeta, meta)
-
 	// Test with empty context
 	emptyCtx := context.Background()
 	assert.Equal(t, "", GetMCPMethod(emptyCtx))
 	assert.Equal(t, "", GetMCPResourceID(emptyCtx))
-	assert.Nil(t, GetMCPArguments(emptyCtx))
-	assert.Nil(t, GetMCPMeta(emptyCtx))
 }
 
 func TestMetaFieldParsing(t *testing.T) {
@@ -1325,14 +1408,6 @@ func TestMetaFieldParsing(t *testing.T) {
 			} else {
 				assert.Equal(t, tt.expectedMeta, parsed.Meta)
 			}
-
-			// Also test the convenience function
-			meta := GetMCPMeta(capturedCtx)
-			if tt.expectedMeta == nil {
-				assert.Nil(t, meta)
-			} else {
-				assert.Equal(t, tt.expectedMeta, meta)
-			}
 		})
 	}
 }
@@ -1448,9 +1523,6 @@ func TestModernMetaParsing(t *testing.T) {
 			require.NotNil(t, parsed)
 			assert.Equal(t, tt.expectedClientInfo, parsed.ClientInfo)
 			assert.Equal(t, tt.expectedProtocolVersion, parsed.ProtocolVersion)
-
-			assert.Equal(t, tt.expectedClientInfo, GetMCPClientInfo(capturedCtx))
-			assert.Equal(t, tt.expectedProtocolVersion, GetMCPProtocolVersion(capturedCtx))
 		})
 	}
 }
@@ -1685,7 +1757,8 @@ func TestParsedMCPMessageWithoutRequest(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			result := parsedMCPMessage(msg)
+			result, err := parsedMCPMessage(msg)
+			require.NoError(t, err)
 			require.NotNil(t, result)
 			tt.checkReq(t, result)
 		})
@@ -1825,7 +1898,8 @@ func TestExtractResourceAndArgumentsNilParams(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			resourceID, arguments, meta := extractResourceAndArguments(tt.method, nil)
+			resourceID, arguments, meta, err := extractResourceAndArguments(tt.method, nil)
+			require.NoError(t, err)
 			assert.Equal(t, tt.expectedResourceID, resourceID)
 			assert.Nil(t, arguments)
 			assert.Nil(t, meta)
@@ -1840,7 +1914,6 @@ func TestConvenienceFunctionsWithNilContext(t *testing.T) {
 
 	assert.Equal(t, "", GetMCPMethod(ctx))
 	assert.Equal(t, "", GetMCPResourceID(ctx))
-	assert.Nil(t, GetMCPArguments(ctx))
 }
 
 func TestHandlerFunctionsEdgeCases(t *testing.T) {

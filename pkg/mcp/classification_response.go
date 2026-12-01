@@ -40,9 +40,8 @@ func ClassificationErrorResponse(req *http.Request, requestID any, err error) *h
 }
 
 // jsonRPCErrorResponse builds an HTTP 400 *http.Response carrying the JSON-RPC
-// error rendered from a CodedError. It backs both ClassificationErrorResponse
-// and BatchUnsupportedResponse so the RoundTripper-layer error shape lives in
-// one place.
+// error rendered from a CodedError. It backs ClassificationErrorResponse so the
+// RoundTripper-layer error shape lives in one place.
 func jsonRPCErrorResponse(req *http.Request, requestID any, err error) *http.Response {
 	body := classificationErrorBody(requestID, err)
 	hdr := make(http.Header)
@@ -67,6 +66,9 @@ func jsonRPCErrorResponse(req *http.Request, requestID any, err error) *http.Res
 //
 // Parse errors retain the standard -32700 code. CodedError supplies Code(),
 // Error(), and optional Data(); other errors fall back to Invalid Params.
+//
+// When requestID is nil, an id carried by err (RequestID() any) is used; only
+// errors raised after the id was validated carry one.
 //
 // MCP narrows base JSON-RPC 2.0 here: schema/2025-11-25 types the error
 // response as `id?: RequestId` where RequestId = string | number, so an
@@ -93,6 +95,12 @@ func classificationErrorBody(requestID any, err error) []byte {
 	resp := map[string]any{
 		"jsonrpc": "2.0",
 		"error":   errBody,
+	}
+	if requestID == nil {
+		var withID interface{ RequestID() any }
+		if errors.As(err, &withID) {
+			requestID = withID.RequestID()
+		}
 	}
 	if session.HasJSONRPCID(requestID) {
 		resp["id"] = requestID

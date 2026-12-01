@@ -8,6 +8,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	ratelimittypes "github.com/stacklok/toolhive/pkg/ratelimit/types"
 )
 
@@ -297,7 +298,8 @@ type MCPServerSpec struct {
 	// +optional
 	ServiceAccount *string `json:"serviceAccount,omitempty"`
 
-	// PermissionProfile defines the permission profile to use
+	// PermissionProfile is deprecated and retained for API compatibility. It is
+	// not supported by the Kubernetes operator and has no effect.
 	// +optional
 	PermissionProfile *PermissionProfileRef `json:"permissionProfile,omitempty"`
 
@@ -348,7 +350,21 @@ type MCPServerSpec struct {
 	// +optional
 	ToolConfigRef *ToolConfigRef `json:"toolConfigRef,omitempty"`
 
-	// ExternalAuthConfigRef references a MCPExternalAuthConfig resource for external authentication.
+	// Instructions sets the instructions clients receive in the result of a successful
+	// initialize or server/discover request: the proxy combines it with the
+	// instructions the MCP server returns, as mode says. Clients commonly add server
+	// instructions to the model's context, so this adds policy or usage guidance
+	// without changing the server.
+	// +optional
+	Instructions *instructions.Config `json:"instructions,omitempty"`
+
+	// ExternalAuthConfigRef references an MCPExternalAuthConfig resource for external authentication.
+	// Supported types are tokenExchange, unauthenticated, embeddedAuthServer, and
+	// obo. For new embedded authorization
+	// server configurations, prefer AuthServerRef. headerInjection, upstreamInject,
+	// and xaa are accepted but not applied by the MCPServer: they take effect when
+	// a VirtualMCPServer discovers this server as a backend. Other types are
+	// reported in status.conditions with Reason: UnsupportedAuthType.
 	// The referenced MCPExternalAuthConfig must exist in the same namespace as this MCPServer.
 	// +optional
 	ExternalAuthConfigRef *ExternalAuthConfigRef `json:"externalAuthConfigRef,omitempty"`
@@ -585,6 +601,11 @@ type SecretRef struct {
 // into the vMCP ConfigMap so the vMCP process receives connection parameters at startup.
 //
 // +kubebuilder:validation:XValidation:rule="self.provider == 'redis' ? has(self.address) : true",message="address is required"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || self.provider == 'redis'",message="tls is only supported when provider is redis"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caCertSecretRef) || !has(self.tls.insecureSkipVerify) || !self.tls.insecureSkipVerify",message="tls.insecureSkipVerify disables certificate verification, so tls.caCertSecretRef would be ignored; set only one"
+// +kubebuilder:validation:XValidation:rule="!has(self.tls) || !has(self.tls.caCertSecretRef) || (size(self.tls.caCertSecretRef.name) > 0 && size(self.tls.caCertSecretRef.key) > 0)",message="tls.caCertSecretRef requires a non-empty name and key"
+//
+//nolint:lll // CEL validation rules exceed line length limit
 type SessionStorageConfig struct {
 	// Provider is the session storage backend type
 	// +kubebuilder:validation:Enum=memory;redis
@@ -613,6 +634,16 @@ type SessionStorageConfig struct {
 	// UsernameRef is a reference to a Secret key containing the Redis ACL username
 	// +optional
 	UsernameRef *SecretKeyRef `json:"usernameRef,omitempty"`
+
+	// TLS enables TLS for the Redis session storage connection and, when rate
+	// limiting is configured, for the rate-limit connection to the same Redis.
+	// When omitted, the connections are plaintext and the Redis password and
+	// session data cross the network unencrypted. An empty object enables TLS
+	// with server certificate verification against the system root CAs; set
+	// caCertSecretRef for a private CA. A failed handshake never falls back to
+	// plaintext. Only used when provider is redis.
+	// +optional
+	TLS *RedisTLSConfig `json:"tls,omitempty"`
 }
 
 // RateLimitConfig defines rate limiting configuration for an MCP server.
@@ -630,10 +661,12 @@ type ToolRateLimitConfig = ratelimittypes.ToolRateLimitConfig
 
 // Permission profile types
 const (
-	// PermissionProfileTypeBuiltin is the type for built-in permission profiles
+	// PermissionProfileTypeBuiltin is the deprecated type for built-in permission
+	// profiles. Permission profiles are not supported for MCPServer workloads.
 	PermissionProfileTypeBuiltin = "builtin"
 
-	// PermissionProfileTypeConfigMap is the type for permission profiles stored in ConfigMaps
+	// PermissionProfileTypeConfigMap is the deprecated type for permission profiles
+	// stored in ConfigMaps. Permission profiles are not supported for MCPServer workloads.
 	PermissionProfileTypeConfigMap = "configmap"
 )
 
@@ -646,7 +679,8 @@ const (
 	AuthzConfigTypeInline = "inline"
 )
 
-// PermissionProfileRef defines a reference to a permission profile
+// PermissionProfileRef defines a deprecated reference to a permission profile.
+// Permission profiles are not supported for MCPServer workloads.
 type PermissionProfileRef struct {
 	// Type is the type of permission profile reference
 	// +kubebuilder:validation:Enum=builtin;configmap
@@ -665,7 +699,8 @@ type PermissionProfileRef struct {
 	Key string `json:"key,omitempty"`
 }
 
-// PermissionProfileSpec defines the permissions for an MCP server
+// PermissionProfileSpec defines deprecated permissions for an MCP server.
+// Permission profiles are not supported for MCPServer workloads.
 // +gendoc
 type PermissionProfileSpec struct {
 	// Read is a list of paths that the MCP server can read from
@@ -683,7 +718,8 @@ type PermissionProfileSpec struct {
 	Network *NetworkPermissions `json:"network,omitempty"`
 }
 
-// NetworkPermissions defines the network permissions for an MCP server
+// NetworkPermissions defines deprecated network permissions for an MCP server.
+// Permission profiles are not supported for MCPServer workloads.
 type NetworkPermissions struct {
 	// Mode specifies the network mode for the container (e.g., "host", "bridge", "none")
 	// When empty, the default container runtime network mode is used
@@ -806,7 +842,8 @@ type ConfigMapAuthzRef struct {
 }
 
 // ExternalAuthConfigRef defines a reference to a MCPExternalAuthConfig resource.
-// The referenced MCPExternalAuthConfig must be in the same namespace as the MCPServer.
+// The referenced MCPExternalAuthConfig must be in the same namespace as the
+// resource containing the reference.
 type ExternalAuthConfigRef struct {
 	// Name is the name of the MCPExternalAuthConfig resource
 	// +kubebuilder:validation:Required

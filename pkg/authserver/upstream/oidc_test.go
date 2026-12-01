@@ -20,8 +20,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-jose/go-jose/v3"
-	"github.com/go-jose/go-jose/v3/jwt"
+	"github.com/go-jose/go-jose/v4"
+	"github.com/go-jose/go-jose/v4/jwt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -193,7 +193,7 @@ func (m *mockOIDCServer) signIDTokenWithClaims(
 		claims[k] = v
 	}
 
-	token, err := jwt.Signed(signer).Claims(claims).CompactSerialize()
+	token, err := jwt.Signed(signer).Claims(claims).Serialize()
 	if err != nil {
 		panic(err)
 	}
@@ -392,63 +392,6 @@ func TestNewOIDCProvider(t *testing.T) {
 		provider.CloseIdleConnections()
 		assert.True(t, providerRequestReusedConn(t, provider.BaseOAuth2Provider, mock.issuer),
 			"a caller-owned client's pool must survive the provider being retired")
-	})
-
-	t.Run("with force consent screen", func(t *testing.T) {
-		t.Parallel()
-
-		mock := newMockOIDCServer(t)
-		t.Cleanup(mock.Close)
-
-		config := &OIDCConfig{
-			CommonOAuthConfig: CommonOAuthConfig{
-				ClientID:     testClientID,
-				ClientSecret: testClientSecret,
-				RedirectURI:  testRedirectURI,
-			},
-			Issuer: mock.issuer,
-		}
-
-		ctx := context.Background()
-		provider, err := NewOIDCProvider(ctx, config, WithForceConsentScreen(true))
-		require.NoError(t, err)
-		require.NotNil(t, provider)
-	})
-
-	t.Run("force consent screen overrides config-level prompt", func(t *testing.T) {
-		t.Parallel()
-
-		mock := newMockOIDCServer(t)
-		t.Cleanup(mock.Close)
-
-		config := &OIDCConfig{
-			CommonOAuthConfig: CommonOAuthConfig{
-				ClientID:     testClientID,
-				ClientSecret: testClientSecret,
-				RedirectURI:  testRedirectURI,
-				AdditionalAuthorizationParams: map[string]string{
-					"prompt":      "login",
-					"access_type": "offline",
-				},
-			},
-			Issuer: mock.issuer,
-		}
-
-		ctx := context.Background()
-		provider, err := NewOIDCProvider(ctx, config, WithForceConsentScreen(true))
-		require.NoError(t, err)
-
-		authURL, err := provider.AuthorizationURL("test-state", "")
-		require.NoError(t, err)
-
-		parsed, err := url.Parse(authURL)
-		require.NoError(t, err)
-
-		query := parsed.Query()
-		// ForceConsentScreen should override config-level prompt=login
-		assert.Equal(t, "consent", query.Get("prompt"))
-		// Config-level access_type should be preserved
-		assert.Equal(t, "offline", query.Get("access_type"))
 	})
 
 	t.Run("scopes without openid returns error", func(t *testing.T) {
@@ -773,6 +716,10 @@ func TestOIDCProviderImpl_ExchangeCodeForIdentity(t *testing.T) {
 		result, err := provider.ExchangeCodeForIdentity(ctx, "test-code", "", "")
 		require.NoError(t, err)
 		assert.Equal(t, "sub-value", result.Subject)
+		assert.Equal(t, mock.issuer, result.VerifiedIssuer)
+		assert.Equal(t, "sub-value", result.VerifiedSubject)
+		assert.Equal(t, "sub", result.VerifiedStableClaim)
+		assert.Equal(t, "sub-value", result.VerifiedStableValue)
 	})
 
 	t.Run("configured SubjectClaim is extracted instead of sub", func(t *testing.T) {
@@ -813,6 +760,12 @@ func TestOIDCProviderImpl_ExchangeCodeForIdentity(t *testing.T) {
 		result, err := provider.ExchangeCodeForIdentity(ctx, "test-code", "", "")
 		require.NoError(t, err)
 		assert.Equal(t, "entra-oid-123", result.Subject)
+		// VerifiedSubject stays the raw ID-token sub even when SubjectClaim maps
+		// Subject to another claim; it is what sub_id discloses.
+		assert.Equal(t, mock.issuer, result.VerifiedIssuer)
+		assert.Equal(t, "rotating-sub", result.VerifiedSubject)
+		assert.Equal(t, "oid", result.VerifiedStableClaim)
+		assert.Equal(t, "entra-oid-123", result.VerifiedStableValue)
 	})
 
 	t.Run("configured SubjectClaim missing from token returns error", func(t *testing.T) {

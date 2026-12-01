@@ -34,7 +34,7 @@ operations through:
 4. **Protocol-aware instrumentation**: MCP-specific insights beyond generic HTTP
    metrics
 
-See [the original design document](https://github.com/stacklok/toolhive-rfcs/blob/main/rfcs/THV-0001-otel-integration-proposal.md) for
+See [the original design document](https://github.com/stacklok/toolhive-rfcs/blob/main/toolhive/THV-0001-otel-integration-proposal.md) for
 more details on the design and goals of this observability architecture.
 
 ## Architecture
@@ -350,7 +350,9 @@ not on the transport port, so a path-scoped route excludes it automatically — 
 adding it back by hand undoes that.
 
 `/health` deliberately stays on the transport port so Kubernetes liveness and
-readiness probes keep working. It exposes no version or build information.
+readiness probes keep working. It exposes no version or build information, and
+for a remote workload its health check error names the remote URL by scheme
+and host only, never its path or query.
 
 > **Cardinality warning.** Metric label values derived from client input (MCP
 > method, tool, and prompt names) are bounded in length, and the OpenTelemetry SDK
@@ -448,6 +450,7 @@ do not increment this counter.
 | `decision` | string | `"allowed"` or `"rejected"` |
 | `scope` | string | `"shared"` or `"per_user"` |
 | `operation_type` | string | `"server"` or `"tool"` |
+| `tool_name` | string | Tool with the configured bucket. Present only when `operation_type` is `"tool"`; omitted for server-scoped decisions. Bounded by the configured per-tool buckets, never by client input |
 
 #### `toolhive_rate_limit_redis_errors` (Counter)
 
@@ -483,6 +486,44 @@ checks.
 |-----------|------|-------------|
 | `namespace` | string | Kubernetes namespace associated with the server |
 | `server` | string | MCPServer or VirtualMCPServer name |
+
+### Embedded Auth Server Metrics
+
+These metrics are emitted by the embedded authorization server for the cap on
+clients created by `/oauth/register` (see
+[Auth Server Storage](arch/11-auth-server-storage.md#dcr-client-cap)). Neither
+carries attributes.
+
+#### `toolhive_authserver_dcr_clients` (Gauge)
+
+Number of unexpired clients counted against the DCR client cap, read from
+storage at collection time. On Redis every replica reads the same shared
+count, so aggregate it across replicas with `max` or `avg`, not `sum`. On the
+in-memory backend each process reports its own count.
+
+#### `toolhive_authserver_dcr_capacity_rejections` (Counter)
+
+Total number of `/oauth/register` requests rejected with HTTP 503 because the
+DCR client cap was reached. Prometheus exports it as
+`toolhive_authserver_dcr_capacity_rejections_total`. Requests rejected by the
+`/oauth/register` rate limit (HTTP 429) are not counted.
+
+#### Alerting on the DCR client cap
+
+Alert on any increase in `toolhive_authserver_dcr_capacity_rejections_total`,
+for example `increase(toolhive_authserver_dcr_capacity_rejections_total[15m]) > 0`.
+Every rejection is a client that could not register, and new registrations
+keep failing until enough counted clients expire. The configured cap is not
+exported as a metric yet, so you cannot alert on the gauge approaching the cap
+before rejections start; compare `toolhive_authserver_dcr_clients` against your
+`storage.max_dcr_clients` value (`storage.maxDCRClients` in the operator
+CRD; default 10,000) instead.
+
+Without telemetry, the auth server logs the cap at WARN, at most once every
+15 minutes, as `DCR client cap reached; rejecting new client registrations`,
+with the cap, the live count, the `Retry-After` value and the number of
+rejections since the previous line. On Redis, it also logs one WARN at startup
+when existing clients already fill the cap.
 
 ## Span Attributes
 
@@ -541,6 +582,13 @@ attributes below.
 | `rate_limit.decision` | string | `"allowed"` or `"rejected"` |
 | `rate_limit.rejected_by` | string | `"none"` for allowed requests, otherwise the bucket that rejected the request |
 | `rate_limit.fail_open` | bool | `true` when an enforcement error is allowed to fail open; otherwise `false` |
+| `rate_limit.tool_name` | string | Tool the request targeted. Set only when the tool has a configured shared or per-user bucket, so client-supplied names without a bucket never reach the span |
+| `rate_limit.user_id` | string | Caller identity used for per-user bucketing. Set whenever the request has an authenticated user |
+
+`rate_limit.user_id` carries the raw identity value (for example a token subject
+or email). It is on the span rather than the metric because user identity is
+unbounded, but trace exports therefore contain user identity. Treat the trace
+backend accordingly (access control and retention).
 
 The bounded `rate_limit.rejected_by` values are:
 

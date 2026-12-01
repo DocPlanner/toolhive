@@ -18,25 +18,41 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"math"
+	"mime"
 	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/ory/fosite"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 	"golang.org/x/time/rate"
 
-	"github.com/stacklok/toolhive/pkg/auth"
+	"github.com/stacklok/toolhive/pkg/authserver/internal/consentpolicy"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
 	"github.com/stacklok/toolhive/pkg/authserver/storage"
 	"github.com/stacklok/toolhive/pkg/authserver/upstream"
-	"github.com/stacklok/toolhive/pkg/oauthproto"
+	"github.com/stacklok/toolhive/pkg/authserver/upstreamfilter"
 )
 
 // NamedUpstream pairs a logical provider name with its OAuth2Provider implementation.
 // The name is used as the storage key and must be unique within the upstream slice.
 type NamedUpstream struct {
-	Name     string
-	Provider upstream.OAuth2Provider
+	Name string
+	// DisplayName is an optional human-readable label shown on the consent page.
+	// It is display-only: never compared, stored, or used to route.
+	DisplayName string
+	Provider    upstream.OAuth2Provider
+	// Issuer and SubjectClaim identify the upstream authority and subject
+	// extraction rule bound onto provider-identity rows for this upstream.
+	// Either both are set or both are empty.
+	Issuer       string
+	SubjectClaim string
 }
 
 // Handler provides HTTP handlers for the OAuth authorization server endpoints.
@@ -45,6 +61,12 @@ type Handler struct {
 	config    *server.AuthorizationServerConfig
 	storage   storage.Storage
 	upstreams []NamedUpstream
+	// continuationFallback is the client store below the CIMD decorator (the
+	// client-admission layer when present, else the innermost store; see
+	// storage.ClientStoreBelowCIMD), selected once at construction.
+	// callbackClient reads it only when the CIMD fetch limiter refuses the
+	// ordinary lookup.
+	continuationFallback fosite.ClientManager
 	// tokenOnly is derived at construction from the absence of upstreams and is
 	// the single source of truth for token-only capability behavior.
 	tokenOnly    bool
@@ -53,10 +75,18 @@ type Handler struct {
 	// expired upstream leg during chain evaluation instead of re-prompting. Nil
 	// when no refresher is configured; an expired leg is then treated as missing.
 	refresher storage.UpstreamTokenRefresher
+	// userKeyedUpstreamStorage is derived from h.storage: set when it keys upstream rows by the
+	// canonical user, so one row is shared by all of a user's clients. It
+	// changes how a login preserves a prior refresh token (storeWithCarryForward).
+	userKeyedUpstreamStorage bool
 	// filter, when set, narrows the authorization chain to a subset of the
 	// configured upstreams once the first leg resolves. Nil when no filter is
 	// configured; the chain then walks all configured upstreams as before.
-	filter UpstreamFilter
+	filter upstreamfilter.UpstreamFilter
+	// consentExemptClientIDs is populated by WithConsentExemptClientIDs until
+	// constructor validation builds consentExemptClientIDSet.
+	consentExemptClientIDs   []string
+	consentExemptClientIDSet map[string]struct{}
 	// registerLimiter bounds the unauthenticated /oauth/register endpoint,
 	// which mints persisted state on every call. Per-process, not per-IP: the
 	// goal is to cap storage growth and log volume, not to be fair between
@@ -64,28 +94,37 @@ type Handler struct {
 	// under- or over-count, and X-Forwarded-For is attacker-controlled without
 	// a trusted proxy list). Because the limit lives on this per-process field,
 	// running N replicas multiplies the effective rate by N — size the
-	// configured rate with replica count in mind. Nil in tests that construct
-	// Handler directly; OAuthRoutes tolerates nil by skipping the gate.
+	// configured rate with replica count in mind. DefaultRegisterRate and
+	// DefaultRegisterBurst unless WithRegisterRateLimit overrides them. Nil in
+	// tests that construct Handler directly; OAuthRoutes tolerates nil by
+	// skipping the gate.
 	registerLimiter *rate.Limiter
-	// cimdAuthorizeLimiter bounds unauthenticated /oauth/authorize requests
-	// whose client_id is a CIMD URL (see oauthproto.IsClientIDMetadataDocumentURL).
-	// Resolving such a client_id — via the CIMD storage decorator's GetClient,
-	// invoked from fosite's NewAuthorizeRequest — now write-through persists a
-	// row with a multi-day TTL (see CIMDStorageDecorator.fetch), so this
-	// endpoint mints persisted state exactly like /oauth/register and needs
-	// the same protection: without it, a flood of distinct CIMD client_id
-	// values (e.g. one host serving generated documents on a wildcard route)
-	// could mint rows as fast as the AS can complete the outbound document
-	// fetches. DCR (non-URL) client_id values are unaffected — they hit
-	// neither this limiter nor the write-through path. Same shape as
-	// registerLimiter: per-process, not per-IP, for the identical reasons.
-	// Nil in tests that construct Handler directly; OAuthRoutes tolerates nil
-	// by skipping the gate.
-	cimdAuthorizeLimiter *rate.Limiter
+	// authorizeLimiter bounds how fast /oauth/authorize stores pending
+	// authorizations. AuthorizeHandler spends a token only on a request that
+	// passed validation and is about to store one, so malformed or
+	// unknown-client requests cannot drain it. Per-process for the same
+	// reasons as registerLimiter, and because a per-process rate times
+	// DefaultPendingAuthorizationTTL is a hard bound on the pending
+	// authorizations one replica can create; a per-IP bucket gives no such
+	// bound against a caller with many addresses. DefaultAuthorizeRate and
+	// DefaultAuthorizeBurst unless WithAuthorizeRateLimit overrides them. Nil
+	// in tests that construct Handler directly, which skips the limit.
+	authorizeLimiter *rate.Limiter
+	// meterProvider supplies dcrMetrics. otel.GetMeterProvider() unless
+	// WithMeterProvider overrides it.
+	meterProvider metric.MeterProvider
+	// dcrMetrics counts DCR cap rejections and reports the live DCR client
+	// count. Nil in tests that construct Handler directly; its methods
+	// tolerate a nil receiver.
+	dcrMetrics *dcrMetrics
+	// capacityWarner logs DCR cap rejections at WARN, bounded by time. Nil in
+	// tests that construct Handler directly; its methods tolerate a nil
+	// receiver.
+	capacityWarner *capacityWarner
 	// deviceAuthorizationLimiter bounds the unauthenticated
 	// /oauth/device_authorization endpoint, which mints persisted state
 	// (a device_code/user_code pair) on every call, exactly like
-	// /oauth/register. Same rate and same per-process (not per-IP)
+	// /oauth/register. Same default rate and same per-process (not per-IP)
 	// reasoning as registerLimiter. Nil when device flow is disabled — in
 	// that case OAuthRoutes never registers the route, so the nil limiter is
 	// never dereferenced. Also nil in tests that construct Handler directly.
@@ -106,7 +145,8 @@ type Handler struct {
 	// field instead of storage directly. Nil when device flow is disabled;
 	// OAuthRoutes never registers DeviceAuthorizationHandler in that case, so
 	// it is never dereferenced.
-	deviceStorage storage.DeviceCodeStorage
+	deviceStorage     storage.DeviceCodeStorage
+	rememberedStorage storage.RememberedConsentStorage
 	// deviceVerificationLimiter bounds the unauthenticated POST /oauth/device
 	// endpoint (DeviceVerificationSubmitHandler), which looks up a
 	// DeviceRequest by the human-entered user_code. RFC 8628 §5.4 requires
@@ -122,50 +162,56 @@ type Handler struct {
 	deviceVerificationLimiter *perIPLimiter
 }
 
-// UpstreamFilter narrows the authorization chain to a subset of the configured
-// upstreams, keyed on the identity established by the first upstream. It is
-// consulted exactly once per authorization, in the callback handler, after the
-// first upstream (upstreams[0]) resolves. The first upstream is always required:
-// it is never passed to the filter and cannot be removed by it.
-//
-// FilterUpstreams receives, in order:
-//   - ctx: the request context of the first leg's callback.
-//   - principal: the upstream-derived identity for authorization decisions. Its
-//     PlatformUserID is the canonical ToolHive user ID (the stable internal
-//     identifier); Subject is the claim-mapped upstream subject (OIDC SubjectClaim,
-//     or "sub"); Claims carries the ID-token/userinfo claims; Name and Email are
-//     populated when the upstream provides them. It carries NO tokens — it is the
-//     credential-free auth.PrincipalInfo projection. The filter MUST treat
-//     principal (including its Claims map) as read-only.
-//   - configured: the names of the non-first configured upstreams, in configured
-//     order.
-//
-// Claims contract: values are untyped and come straight from the upstream IdP, so
-// implementations MUST assert types defensively (e.g. comma-ok on map/slice
-// access) — a malformed IdP response must not be able to panic the filter. Claims
-// is nil not only for OAuth2 identityFromToken / synthetic upstreams (which resolve
-// no structured claim set) but also on a transient OIDC claims-extraction failure,
-// so a security-relevant filter MUST treat nil/absent claims as fail-closed. Note
-// that the `aud` claim, when present, is the upstream IdP's client_id — not this
-// authorization server.
-//
-// It returns the subset to keep. The handler preserves configured order and
-// ignores any returned name that is not one of the non-first configured upstreams,
-// so the filter cannot reorder the chain or introduce unknown providers. A
-// returned error fails the authorization with a server error — the handler never
-// falls back to walking every upstream on error.
-//
-// The "first-leg identity" guarantee holds even across a rolling upgrade of a
-// persistent backend: a subsequent-leg pending that lacks a computed chain (e.g.
-// one written before this feature existed) is rejected and forces a fresh
-// authorization, rather than re-running the filter against a later leg.
-type UpstreamFilter interface {
-	FilterUpstreams(
-		ctx context.Context,
-		principal auth.PrincipalInfo,
-		configured []string,
-	) ([]string, error)
+// DefaultRegisterRate and DefaultRegisterBurst bound /oauth/register when no
+// rate is configured: 1 registration/sec sustained, burst of 5. Generous for
+// legitimate tooling (a client registers once, then reuses its client_id),
+// tight enough that an unauthenticated caller cannot grow the client keyspace
+// or the log stream faster than operators can react.
+const (
+	DefaultRegisterRate  rate.Limit = 1
+	DefaultRegisterBurst int        = 5
+)
+
+// DefaultAuthorizeRate and DefaultAuthorizeBurst bound the pending
+// authorizations /oauth/authorize stores: 10 per second sustained, burst of
+// 20. A user starts one authorization per login, so this is well above
+// legitimate traffic, while it keeps the pending authorizations a replica can
+// hold within their 10-minute TTL to about 6000.
+const (
+	DefaultAuthorizeRate  rate.Limit = 10
+	DefaultAuthorizeBurst int        = 20
+)
+
+// WithAuthorizeRateLimit overrides the rate (per second) and burst at which
+// /oauth/authorize stores pending authorizations. The limit is per process:
+// N replicas admit N times the rate. NewHandler rejects a non-positive rate
+// or burst.
+func WithAuthorizeRateLimit(r rate.Limit, burst int) Option {
+	return func(h *Handler) {
+		h.authorizeLimiter = rate.NewLimiter(r, burst)
+	}
 }
+
+// WithRegisterRateLimit overrides the /oauth/register rate (registrations per
+// second) and burst. The limit is per process: N replicas admit N times the
+// rate. NewHandler rejects a non-positive rate or burst.
+func WithRegisterRateLimit(r rate.Limit, burst int) Option {
+	return func(h *Handler) {
+		h.registerLimiter = rate.NewLimiter(r, burst)
+	}
+}
+
+// WithMeterProvider sets the meter provider for the DCR metrics. Without it,
+// NewHandler uses the global otel.GetMeterProvider().
+func WithMeterProvider(mp metric.MeterProvider) Option {
+	return func(h *Handler) {
+		h.meterProvider = mp
+	}
+}
+
+// UpstreamFilter is a compatibility alias for upstreamfilter.UpstreamFilter.
+// See that interface for the first-leg lifecycle and filtering contract.
+type UpstreamFilter = upstreamfilter.UpstreamFilter
 
 // Option configures optional Handler behavior at construction time.
 type Option func(*Handler)
@@ -184,9 +230,26 @@ func WithUpstreamRefresher(r storage.UpstreamTokenRefresher) Option {
 // subset of the configured upstreams once the first leg resolves. When unset, the
 // handler walks all configured upstreams — the behavior before this option
 // existed. See UpstreamFilter for the contract.
-func WithUpstreamFilter(f UpstreamFilter) Option {
+func WithUpstreamFilter(f upstreamfilter.UpstreamFilter) Option {
 	return func(h *Handler) {
 		h.filter = f
+	}
+}
+
+// WithConsentExemptClientIDs configures the client IDs preauthorized to skip
+// ToolHive's consent page. Listing a client ID preauthorizes whatever registration
+// currently holds that ID, for whichever user completes upstream authentication.
+// It is not per-user consent, and runtime eligibility checks do not prove where
+// the registration came from. The embedder must control registration writes for
+// exempt IDs; replacement or permission expansion transfers or broadens
+// preauthorization. Removing an ID affects new requests only and does not revoke
+// tokens or cancel already-approved flows. Upstream authentication still runs.
+// The IDs are copied when the option is created, and repeated options replace the
+// list.
+func WithConsentExemptClientIDs(ids []string) Option {
+	clientIDs := slices.Clone(ids)
+	return func(h *Handler) {
+		h.consentExemptClientIDs = slices.Clone(clientIDs)
 	}
 }
 
@@ -212,39 +275,25 @@ func NewHandler(
 		return nil, fmt.Errorf(
 			"handlers: AuthorizationServerConfig with embedded *fosite.Config must be non-nil")
 	}
-	seen := make(map[string]struct{}, len(upstreams))
-	for _, u := range upstreams {
-		if u.Name == "" {
-			return nil, fmt.Errorf("handlers: upstream entry has empty name")
-		}
-		if u.Provider == nil {
-			return nil, fmt.Errorf("handlers: upstream %q has nil provider", u.Name)
-		}
-		if _, dup := seen[u.Name]; dup {
-			return nil, fmt.Errorf("handlers: duplicate upstream name %q", u.Name)
-		}
-		seen[u.Name] = struct{}{}
+	if err := validateNamedUpstreams(upstreams); err != nil {
+		return nil, err
 	}
 	h := &Handler{
-		provider:     provider,
-		config:       config,
-		storage:      stor,
-		upstreams:    upstreams,
-		tokenOnly:    len(upstreams) == 0,
-		userResolver: NewUserResolver(stor),
-		// 1 registration/sec sustained, burst of 5: generous for legitimate
-		// tooling (a client registers once, then reuses its client_id), tight
-		// enough that an unauthenticated caller cannot grow the client
-		// keyspace or the log stream faster than operators can react.
-		registerLimiter: rate.NewLimiter(rate.Limit(1), 5),
-		// Same rate as registerLimiter: this gate protects the same kind of
-		// unauthenticated persisted-state minting, just reached through
-		// /oauth/authorize instead of /oauth/register.
-		cimdAuthorizeLimiter: rate.NewLimiter(rate.Limit(1), 5),
-		deviceCodeInterval:   deviceCodeInterval(config.DeviceCodeInterval),
+		provider:                 provider,
+		config:                   config,
+		storage:                  stor,
+		userKeyedUpstreamStorage: storage.IsUserKeyed(stor),
+		upstreams:                upstreams,
+		tokenOnly:                len(upstreams) == 0,
+		userResolver:             newUserResolver(stor, upstreams),
+		continuationFallback:     storage.ClientStoreBelowCIMD(stor),
+		registerLimiter:          rate.NewLimiter(DefaultRegisterRate, DefaultRegisterBurst),
+		authorizeLimiter:         rate.NewLimiter(DefaultAuthorizeRate, DefaultAuthorizeBurst),
+		meterProvider:            otel.GetMeterProvider(),
+		deviceCodeInterval:       deviceCodeInterval(config.DeviceCodeInterval),
 	}
 	if config.DeviceFlowEnabled {
-		// Same rate as registerLimiter: this gate protects the same kind of
+		// Same rate as registerLimiter's default: this gate protects the same kind of
 		// unauthenticated persisted-state minting, just reached through
 		// /oauth/device_authorization instead of /oauth/register.
 		h.deviceAuthorizationLimiter = rate.NewLimiter(rate.Limit(1), 5)
@@ -259,10 +308,37 @@ func NewHandler(
 		}
 		h.deviceStorage = deviceStorage
 	}
+	if base, err := url.Parse(config.GetAuthorizationEndpointBaseURL()); err == nil && base.Scheme == "https" {
+		h.rememberedStorage, _ = storage.Unwrap(stor).(storage.RememberedConsentStorage)
+	}
 	for _, o := range opts {
 		o(h)
 	}
+	if err := validateLimiter("register", h.registerLimiter); err != nil {
+		return nil, err
+	}
+	if err := validateLimiter("authorize", h.authorizeLimiter); err != nil {
+		return nil, err
+	}
+	if err := h.initConsentExemptions(); err != nil {
+		return nil, err
+	}
+	// Registered last: the gauge callback outlives a failed constructor.
+	metrics, err := newDCRMetrics(h.meterProvider, stor)
+	if err != nil {
+		return nil, fmt.Errorf("handlers: %w", err)
+	}
+	h.dcrMetrics = metrics
+	h.capacityWarner = newCapacityWarner(stor)
 	return h, nil
+}
+
+// Close releases what NewHandler registered outside the Handler: the DCR
+// client gauge's callback, which holds the storage. Call it when the server
+// shuts down so a rebuilt server in the same process does not leave a
+// callback reading closed storage.
+func (h *Handler) Close() error {
+	return h.dcrMetrics.close()
 }
 
 // deviceCodeInterval returns configured, falling back to
@@ -277,18 +353,21 @@ func deviceCodeInterval(configured time.Duration) time.Duration {
 }
 
 // Routes returns a router with all OAuth/OIDC endpoints registered.
-func (h *Handler) Routes() http.Handler {
+// Optional middleware is installed before registering routes.
+func (h *Handler) Routes(middlewares ...func(http.Handler) http.Handler) http.Handler {
 	r := chi.NewRouter()
+	r.Use(middlewares...)
 	h.OAuthRoutes(r)
 	h.WellKnownRoutes(r)
 	return r
 }
 
-// OAuthRoutes registers OAuth endpoints (authorize, callback, token, register,
+// OAuthRoutes registers OAuth endpoints (authorize, consent, callback, token, register,
 // and the device flow's device_authorization/verification routes when enabled)
 // on the provided router.
 func (h *Handler) OAuthRoutes(r chi.Router) {
-	r.Get("/oauth/authorize", h.rateLimitCIMDAuthorize(h.AuthorizeHandler))
+	r.Get("/oauth/authorize", rejectMultipartAuthorizeBody(h.AuthorizeHandler))
+	r.Post("/oauth/consent", h.ConsentHandler)
 	// /oauth/callback is shared by the OAuth-client authorization_code flow
 	// and (when device flow is enabled) the verification page's upstream
 	// login -- an upstream's redirect_uri is fixed per upstream at
@@ -299,7 +378,7 @@ func (h *Handler) OAuthRoutes(r chi.Router) {
 	// /oauth/authorize set, so it must be served on the same host (see
 	// browser_binding.go).
 	r.Get("/oauth/callback", h.CallbackHandler)
-	r.Post("/oauth/token", h.TokenHandler)
+	r.Post(server.TokenEndpointPath, h.TokenHandler)
 	r.Post("/oauth/register", h.rateLimitRegister(h.RegisterClientHandler))
 	if h.config.DeviceFlowEnabled {
 		r.Post("/oauth/device_authorization", h.rateLimitDeviceAuthorization(h.DeviceAuthorizationHandler))
@@ -316,7 +395,7 @@ func (h *Handler) OAuthRoutes(r chi.Router) {
 func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		if h.registerLimiter != nil && !h.registerLimiter.Allow() {
-			w.Header().Set("Retry-After", "1")
+			w.Header().Set("Retry-After", strconv.Itoa(limiterRetryAfterSeconds(h.registerLimiter)))
 			http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
 			return
 		}
@@ -324,31 +403,128 @@ func (h *Handler) rateLimitRegister(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// rateLimitCIMDAuthorize gates /oauth/authorize requests whose client_id is a
-// CIMD URL, before next (and therefore before fosite's NewAuthorizeRequest,
-// which is what triggers GetClient and the CIMD write-through) ever runs.
-// Over the limit it returns 429 with a Retry-After hint, mirroring
-// rateLimitRegister. A request whose client_id is empty, missing, or not
-// URL-shaped (an ordinary DCR client_id) is never gated here — it falls
-// straight through to next, unaffected by this limiter's state.
-//
-// req.Form is parsed (not req.URL.Query()) so this reads the same client_id
-// fosite itself will see, including a form-encoded body on this GET-only
-// route; ParseForm is idempotent, so a later parse inside next re-reads
-// exactly the same values.
-func (h *Handler) rateLimitCIMDAuthorize(next http.HandlerFunc) http.HandlerFunc {
+// validateLimiter rejects the named endpoint's limiter without a finite
+// positive rate and a positive burst. rate.Inf (math.MaxFloat64, not +Inf)
+// would silently disable limiting, and NaN passes a plain <= 0 check.
+func validateLimiter(name string, l *rate.Limiter) error {
+	lim := float64(l.Limit())
+	if math.IsNaN(lim) || math.IsInf(lim, 0) || l.Limit() == rate.Inf || lim <= 0 || l.Burst() <= 0 {
+		return fmt.Errorf("handlers: %s rate limit must have a finite positive rate and positive burst, got %v/s burst %d",
+			name, l.Limit(), l.Burst())
+	}
+	return nil
+}
+
+// initConsentExemptions validates the consent-exempt client IDs set by
+// WithConsentExemptClientIDs and indexes them for lookup.
+func (h *Handler) initConsentExemptions() error {
+	if err := consentpolicy.Validate(
+		h.consentExemptClientIDs,
+		h.config.GetAuthorizationEndpointBaseURL(),
+		h.config.GetAccessTokenIssuer(),
+		len(h.upstreams),
+	); err != nil {
+		return fmt.Errorf("handlers: %w", err)
+	}
+	h.consentExemptClientIDSet = make(map[string]struct{}, len(h.consentExemptClientIDs))
+	for _, id := range h.consentExemptClientIDs {
+		h.consentExemptClientIDSet[id] = struct{}{}
+	}
+	h.consentExemptClientIDs = nil
+	return nil
+}
+
+// validateNamedUpstreams checks that every upstream entry has a unique non-empty
+// name, a non-nil provider, and either both or neither binding fields set.
+func validateNamedUpstreams(upstreams []NamedUpstream) error {
+	seen := make(map[string]struct{}, len(upstreams))
+	for _, u := range upstreams {
+		if u.Name == "" {
+			return fmt.Errorf("handlers: upstream entry has empty name")
+		}
+		if u.Provider == nil {
+			return fmt.Errorf("handlers: upstream %q has nil provider", u.Name)
+		}
+		if (u.Issuer == "") != (u.SubjectClaim == "") {
+			return fmt.Errorf("handlers: upstream %q must set both Issuer and SubjectClaim or neither", u.Name)
+		}
+		if _, dup := seen[u.Name]; dup {
+			return fmt.Errorf("handlers: duplicate upstream name %q", u.Name)
+		}
+		seen[u.Name] = struct{}{}
+	}
+	return nil
+}
+
+// newUserResolver builds the resolver for the configured upstreams. Only the
+// first upstream creates users. Every login chain starts there, and later
+// upstreams carry the user it resolved, so a later upstream's identity may resolve
+// through an existing link but never creates a user or link.
+func newUserResolver(stor storage.UserStorage, upstreams []NamedUpstream) *UserResolver {
+	if len(upstreams) == 0 {
+		return NewUserResolver(stor)
+	}
+	opts := make([]ResolverOption, 0, 1+len(upstreams))
+	opts = append(opts, WithCreateOnlyFor(upstreams[0].Name))
+	for _, u := range upstreams {
+		if u.Issuer != "" && u.SubjectClaim != "" {
+			opts = append(opts, WithIdentityBinding(u.Name, u.Issuer, u.SubjectClaim))
+		}
+	}
+	return NewUserResolver(stor, opts...)
+}
+
+// limiterRetryAfterSeconds returns the Retry-After value for a request l
+// refused: 1/rate seconds, the longest the limiter can take to refill one
+// token, rounded up and at least 1. A partly refilled bucket frees a token
+// sooner, so this is an upper bound. A rate below 1/s therefore advertises a
+// wait longer than a second, so a
+// client honouring the header does not retry into further 429s. The result
+// is clamped to math.MaxInt32 so a vanishingly small rate cannot overflow int.
+func limiterRetryAfterSeconds(l *rate.Limiter) int {
+	return int(min(max(math.Ceil(1/float64(l.Limit())), 1), math.MaxInt32))
+}
+
+// rejectMultipartAuthorizeBody prevents Fosite from accepting multipart GET
+// bodies on /oauth/authorize. The endpoint's parameters must come from the query
+// string; otherwise client_id could bypass the client-hiding checks that use
+// ParseForm, which do not read multipart GET bodies.
+func rejectMultipartAuthorizeBody(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		if h.cimdAuthorizeLimiter != nil {
-			_ = req.ParseForm()
-			clientID := req.Form.Get("client_id")
-			if oauthproto.IsClientIDMetadataDocumentURL(clientID) && !h.cimdAuthorizeLimiter.Allow() {
-				w.Header().Set("Retry-After", "1")
-				http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
-				return
-			}
+		mediaType, _, err := mime.ParseMediaType(req.Header.Get("Content-Type"))
+		if err == nil && strings.HasPrefix(mediaType, "multipart/") {
+			// WARN on purpose although a caller can trigger it: this is a
+			// request-shape rejection and the operator-visible signal. Only the
+			// media type and path are logged, never client_id or other input.
+			slog.WarnContext(req.Context(), "rejected multipart request body on authorize endpoint",
+				"media_type", mediaType, "path", req.URL.Path)
+			http.Error(w, "multipart request bodies are not supported", http.StatusBadRequest)
+			return
 		}
 		next(w, req)
 	}
+}
+
+// writeCIMDRateLimited writes the plain-text 429 for a client lookup refused by
+// the CIMD storage decorator's fetch limiter, matching rateLimitRegister's
+// response. It is used only by the authorize endpoint: the client is unresolved
+// there, so its redirect_uri cannot be trusted (RFC 6749 section 4.1.2.1) and
+// no OAuth error can be redirected to it.
+func writeCIMDRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	http.Error(w, "rate limit exceeded, retry later", http.StatusTooManyRequests)
+}
+
+// writeCIMDRateLimitedOAuth writes the 429 for a CIMD client lookup refused by
+// the fetch limiter as an RFC 6749 section 5.2 JSON error. It is used by the
+// token and device authorization endpoints only. The status stays 429 and the
+// code is temporarily_unavailable: section 5.2 has no rate-limit code and
+// defines temporarily_unavailable only for the authorization endpoint, so this
+// is an extension that clients tolerate (fosite defines the same code).
+func writeCIMDRateLimitedOAuth(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "1")
+	writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable",
+		"client metadata fetch rate limit exceeded, retry later")
 }
 
 // rateLimitDeviceAuthorization gates the unauthenticated
@@ -418,12 +594,20 @@ func (h *Handler) WellKnownRoutes(r chi.Router) {
 // succeeds. If refresh is impossible or fails, the leg is reported as missing so
 // the user is re-prompted up front, rather than the stale token surfacing as a
 // runtime auth error later at MCP-request token-swap time.
-func (h *Handler) nextMissingUpstream(ctx context.Context, sessionID string, chain []string) (string, error) {
+//
+// skipped names legs that failed earlier in this walk and were skipped under
+// NonFatalSecondaryLegs (see PendingAuthorization.SkippedUpstreams). They are
+// never returned, so a skipped leg is not prompted again in the same walk even
+// though it still has no satisfying token.
+func (h *Handler) nextMissingUpstream(ctx context.Context, sessionID string, chain, skipped []string) (string, error) {
 	stored, err := h.storage.GetAllUpstreamTokens(ctx, sessionID)
 	if err != nil {
 		return "", fmt.Errorf("failed to check upstream token state: %w", err)
 	}
 	for _, name := range chain {
+		if slices.Contains(skipped, name) {
+			continue
+		}
 		tokens, ok := stored[name]
 		if !ok || tokens == nil {
 			// No token stored for this leg — prompt.
@@ -456,7 +640,7 @@ func (h *Handler) nextMissingUpstream(ctx context.Context, sessionID string, cha
 //
 // principal is the first upstream's resolved identity, passed through to the filter
 // (see UpstreamFilter); it is unused when no filter is configured.
-func (h *Handler) computeChain(ctx context.Context, principal auth.PrincipalInfo) ([]string, error) {
+func (h *Handler) computeChain(ctx context.Context, principal FilterPrincipal) ([]string, error) {
 	chain := []string{h.upstreams[0].Name}
 	rest := h.upstreams[1:]
 	if len(rest) == 0 {
@@ -509,12 +693,19 @@ func (h *Handler) computeChain(ctx context.Context, principal auth.PrincipalInfo
 // principal is the identity resolved by the leg that just completed; it is passed
 // to computeChain (and thus the filter) only on the first leg, where it reflects
 // the identity provider. Subsequent legs reuse the stored chain and ignore it.
+//
+// A first leg carries neither a chain nor skipped legs, so a pending that names
+// either is stale or tampered and is rejected. A subsequent leg's skipped set is
+// validated against the chain it carries (see validateSkipped).
 func (h *Handler) resolveChain(
 	ctx context.Context,
 	pending *storage.PendingAuthorization,
-	principal auth.PrincipalInfo,
+	principal FilterPrincipal,
 ) ([]string, error) {
 	if pending.ResolvedUserID == "" {
+		if len(pending.ChainUpstreams) > 0 || len(pending.SkippedUpstreams) > 0 {
+			return nil, fmt.Errorf("first chain leg carries a chain or skipped upstreams (stale or tampered pending authorization)")
+		}
 		// True first leg — compute with this (the first) leg's request context.
 		return h.computeChain(ctx, principal)
 	}
@@ -524,7 +715,35 @@ func (h *Handler) resolveChain(
 	if err := h.validateChain(pending.ChainUpstreams); err != nil {
 		return nil, fmt.Errorf("stored upstream chain is invalid: %w", err)
 	}
+	if err := validateSkipped(pending.ChainUpstreams, pending.SkippedUpstreams); err != nil {
+		return nil, fmt.Errorf("stored skipped upstreams are invalid: %w", err)
+	}
 	return pending.ChainUpstreams, nil
+}
+
+// validateSkipped rejects a skipped-leg set loaded from storage that the chain
+// does not admit: every entry must be a member of chain other than its first
+// (identity) upstream, with no duplicates. A pending that breaks this is stale or
+// tampered; honouring it could skip the identity leg.
+func validateSkipped(chain, skipped []string) error {
+	if len(skipped) == 0 {
+		return nil
+	}
+	if len(chain) == 0 {
+		return fmt.Errorf("skipped upstreams set on an empty chain")
+	}
+	for i, name := range skipped {
+		if name == chain[0] {
+			return fmt.Errorf("the first upstream %q cannot be skipped", name)
+		}
+		if !slices.Contains(chain[1:], name) {
+			return fmt.Errorf("skipped upstream %q is not a non-first member of the chain", name)
+		}
+		if slices.Contains(skipped[:i], name) {
+			return fmt.Errorf("skipped upstream %q is duplicated", name)
+		}
+	}
+	return nil
 }
 
 // validateChain rejects an upstream chain loaded from storage that does not agree

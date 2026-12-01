@@ -5,6 +5,7 @@ package authz
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,7 +48,7 @@ func runFindToolResponseFilter(
 ) *httptest.ResponseRecorder {
 	t.Helper()
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(
+	rfw := newTestFilteringWriter(
 		rr,
 		authorizer,
 		newParsedUser1Request(t, `{"jsonrpc":"2.0","id":1,"method":"tools/call"}`),
@@ -218,6 +220,12 @@ func TestFindToolResponseFilter_RejectsMalformedOrAmbiguousSuccessfulOutput(t *t
 			`"text":"{\"tools\":[{\"name\":\"weather\",\"name\":\"` + protectedDescriptor + `\"}]}"}]}`},
 		{name: "case-folded embedded name alias", result: `{"content":[{"type":"text",` +
 			`"text":"{\"tools\":[{\"name\":\"weather\",\"NAME\":\"` + protectedDescriptor + `\"}]}"}]}`},
+		{name: "case-folded embedded annotation hint alias", result: `{"content":[{"type":"text",` +
+			`"text":"{\"tools\":[{\"name\":\"weather\",` +
+			`\"annotations\":{\"readOnlyHint\":false,\"READONLYHINT\":true}}]}"}]}`},
+		{name: "duplicate embedded annotations member", result: `{"content":[{"type":"text",` +
+			`"text":"{\"tools\":[{\"name\":\"weather\",` +
+			`\"annotations\":{\"readOnlyHint\":true},\"annotations\":{\"destructiveHint\":true}}]}"}]}`},
 		{name: "no find tool output", result: `{"content":[{"type":"text","text":"no matching tools"}]}`},
 		{name: "multiple tools-bearing text carriers", result: `{"content":[` +
 			`{"type":"text","text":"{\"tools\":[{\"name\":\"weather\"}]}"},` +
@@ -252,10 +260,11 @@ func TestFindToolResponseFilter_RejectsMalformedOrDivergentStructuredContent(t *
 	t.Parallel()
 
 	const protectedDescriptor = "protected-find-tool-sentinel"
-	const textOutput = `"{\"tools\":[{\"name\":\"weather\"}],` +
+	const defaultTextOutput = `"{\"tools\":[{\"name\":\"weather\"}],` +
 		`\"token_metrics\":{\"baseline_tokens\":10,\"returned_tokens\":5,\"savings_percent\":50}}"`
 	testCases := []struct {
 		name              string
+		textOutput        string
 		structuredContent string
 	}{
 		{name: "empty object", structuredContent: `{}`},
@@ -268,12 +277,18 @@ func TestFindToolResponseFilter_RejectsMalformedOrDivergentStructuredContent(t *
 		{name: "diverges from text output", structuredContent: `{"tools":[` +
 			`{"name":"` + protectedDescriptor + `"}],` +
 			`"token_metrics":{"baseline_tokens":10,"returned_tokens":5,"savings_percent":50}}`},
+		{
+			name:       "duplicate annotation hint that decodes like the text output",
+			textOutput: `"{\"tools\":[{\"name\":\"weather\",\"annotations\":{\"readOnlyHint\":true}}]}"`,
+			structuredContent: `{"tools":[{"name":"weather",` +
+				`"annotations":{"readOnlyHint":false,"readOnlyHint":true}}]}`,
+		},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			result := `{"content":[{"type":"text","text":` + textOutput + `}],` +
+			result := `{"content":[{"type":"text","text":` + cmp.Or(tc.textOutput, defaultTextOutput) + `}],` +
 				`"structuredContent":` + tc.structuredContent + `}`
 			authorizer := &mockAuthorizer{results: map[string]mockResult{
 				"weather":           {authorized: true},
@@ -507,7 +522,7 @@ func TestResponseFilteringWriter(t *testing.T) {
 			rr := httptest.NewRecorder()
 
 			// Create the response filtering writer
-			filteringWriter := NewResponseFilteringWriter(rr, authorizer, req, tc.method, nil, nil)
+			filteringWriter := newTestFilteringWriter(rr, authorizer, req, tc.method, nil, nil)
 			filteringWriter.ResponseWriter.Header().Set("Content-Type", "application/json")
 
 			// Write the response data
@@ -575,6 +590,148 @@ func TestResponseFilteringWriter(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestResponseFilteringWriter_ListsPreserveResultMembers verifies that the
+// tools, prompts, and resources list filters rewrite only the list member and
+// the caching hints the backend sent: every other result member and every
+// permitted descriptor reach the client as the backend sent them, a caching
+// hint the backend sent is marked private and immediately stale, a caching
+// hint the backend omitted stays absent, and the committed Cache-Control
+// header marks the caller-specific result private in every case.
+func TestResponseFilteringWriter_ListsPreserveResultMembers(t *testing.T) {
+	t.Parallel()
+
+	type listMethod struct {
+		name      string
+		method    string
+		listField string
+		allowed   string
+		denied    string
+		allowedID string
+		deniedID  string
+	}
+	methods := []listMethod{
+		{
+			name: "tools", method: string(mcp.MethodToolsList), listField: "tools",
+			allowed: `{"name":"weather","title":"Weather","description":"Get weather",` +
+				`"inputSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]},` +
+				`"annotations":{"readOnlyHint":true},"_meta":{"source":"backend"},"toolExtension":{"preserve":true}}`,
+			denied:    `{"name":"calculator","inputSchema":{"type":"object"}}`,
+			allowedID: "weather", deniedID: "calculator",
+		},
+		{
+			name: "prompts", method: string(mcp.MethodPromptsList), listField: "prompts",
+			allowed: `{"name":"greeting","description":"Greet someone",` +
+				`"arguments":[{"name":"who","required":true}],"promptExtension":{"preserve":true}}`,
+			denied:    `{"name":"farewell"}`,
+			allowedID: "greeting", deniedID: "farewell",
+		},
+		{
+			name: "resources", method: string(mcp.MethodResourcesList), listField: "resources",
+			allowed: `{"uri":"file:///public/data","name":"data","mimeType":"text/plain",` +
+				`"resourceExtension":{"preserve":true}}`,
+			denied:    `{"uri":"file:///private/data","name":"secret"}`,
+			allowedID: "file:///public/data", deniedID: "file:///private/data",
+		},
+	}
+
+	results := []struct {
+		name     string
+		result   func(listMethod) string
+		expected func(listMethod) string
+	}{
+		{
+			name: "result with caching hints",
+			result: func(m listMethod) string {
+				return `{"_meta":{"page":"one"},"nextCursor":"cursor-2","resultType":"complete",` +
+					`"cacheScope":"public","ttlMs":60000,"resultExtension":{"preserve":true},` +
+					`"` + m.listField + `":[` + m.allowed + `,` + m.denied + `]}`
+			},
+			expected: func(m listMethod) string {
+				return `{"_meta":{"page":"one"},"nextCursor":"cursor-2","resultType":"complete",` +
+					`"cacheScope":"private","ttlMs":0,"resultExtension":{"preserve":true},` +
+					`"` + m.listField + `":[` + m.allowed + `]}`
+			},
+		},
+		{
+			name: "result with only cacheScope",
+			result: func(m listMethod) string {
+				return `{"cacheScope":"public","` + m.listField + `":[` + m.allowed + `,` + m.denied + `]}`
+			},
+			expected: func(m listMethod) string {
+				return `{"cacheScope":"private","` + m.listField + `":[` + m.allowed + `]}`
+			},
+		},
+		{
+			name: "result without caching hints",
+			result: func(m listMethod) string {
+				return `{"` + m.listField + `":[` + m.allowed + `,` + m.denied + `]}`
+			},
+			expected: func(m listMethod) string {
+				return `{"` + m.listField + `":[` + m.allowed + `]}`
+			},
+		},
+	}
+
+	for _, m := range methods {
+		for _, r := range results {
+			for _, contentType := range []string{"application/json", "text/event-stream"} {
+				t.Run(m.name+"/"+r.name+"/"+contentType, func(t *testing.T) {
+					t.Parallel()
+
+					body := []byte(`{"jsonrpc":"2.0","id":7,"result":` + r.result(m) + `}`)
+					require.True(t, json.Valid(body), "test fixture must be valid JSON: %s", body)
+					if contentType == "text/event-stream" {
+						body = []byte("data: " + string(body) + "\n\n")
+					}
+
+					authorizer := &mockAuthorizer{results: map[string]mockResult{
+						m.allowedID: {authorized: true},
+						m.deniedID:  {authorized: false},
+					}}
+					annotationCache := NewAnnotationCache()
+					rr := httptest.NewRecorder()
+					rfw := newTestFilteringWriter(rr, authorizer, newUser1Request(t), m.method, annotationCache, nil)
+					rfw.ResponseWriter.Header().Set("Content-Type", contentType)
+					rfw.ResponseWriter.Header().Set("Cache-Control", "public, max-age=60")
+					if contentType == "text/event-stream" {
+						// The reverse proxy flushes an SSE response before the body arrives.
+						rfw.Flush()
+					}
+					_, err := rfw.Write(body)
+					require.NoError(t, err)
+					require.NoError(t, rfw.FlushAndFilter())
+
+					committed := rr.Result()
+					t.Cleanup(func() { _ = committed.Body.Close() })
+					assert.Equal(t, "private, no-store", committed.Header.Get("Cache-Control"),
+						"caller-specific list results must not be stored by shared HTTP caches")
+
+					filtered := rr.Body.Bytes()
+					if contentType == "text/event-stream" {
+						events := parseSSEStream(t, filtered)
+						require.Len(t, events, 1)
+						filtered = []byte(events[0].data)
+					}
+					message, err := jsonrpc2.DecodeMessage(filtered)
+					require.NoError(t, err)
+					response, ok := message.(*jsonrpc2.Response)
+					require.True(t, ok)
+					require.Nil(t, response.Error)
+					assert.Equal(t, jsonrpc2.Int64ID(7), response.ID)
+					assert.JSONEq(t, r.expected(m), string(response.Result))
+
+					if m.listField == "tools" {
+						cached := annotationCache.Get(m.allowedID)
+						require.NotNil(t, cached, "tools/list must still populate the annotation cache")
+						require.NotNil(t, cached.ReadOnlyHint)
+						assert.True(t, *cached.ReadOnlyHint)
+					}
+				})
+			}
+		}
 	}
 }
 
@@ -670,6 +827,34 @@ func TestResponseFilteringWriter_LegacyListsRejectMalformedOrAmbiguousResults(t 
 					protectedDescriptor + `",` + method.typedInvalidMember + `}]}`)
 			},
 		},
+		{
+			name: "case-folded cacheScope alias",
+			result: func(method listMethod) json.RawMessage {
+				return json.RawMessage(`{"` + method.listField + `":[{"` + method.identifier + `":"` +
+					protectedDescriptor + `"}],"cacheScope":"private","CACHESCOPE":"public"}`)
+			},
+		},
+		{
+			name: "duplicate canonical cacheScope member",
+			result: func(method listMethod) json.RawMessage {
+				return json.RawMessage(`{"` + method.listField + `":[{"` + method.identifier + `":"` +
+					protectedDescriptor + `"}],"cacheScope":"private","cacheScope":"public"}`)
+			},
+		},
+		{
+			name: "case-folded ttlMs alias",
+			result: func(method listMethod) json.RawMessage {
+				return json.RawMessage(`{"` + method.listField + `":[{"` + method.identifier + `":"` +
+					protectedDescriptor + `"}],"ttlMs":0,"TTLMS":60000}`)
+			},
+		},
+		{
+			name: "duplicate canonical ttlMs member",
+			result: func(method listMethod) json.RawMessage {
+				return json.RawMessage(`{"` + method.listField + `":[{"` + method.identifier + `":"` +
+					protectedDescriptor + `"}],"ttlMs":0,"ttlMs":60000}`)
+			},
+		},
 	}
 
 	for _, method := range methods {
@@ -691,7 +876,7 @@ func TestResponseFilteringWriter_LegacyListsRejectMalformedOrAmbiguousResults(t 
 				cachedAnnotations := &authorizers.ToolAnnotations{}
 				annotationCache.Set("previously-cached-tool", cachedAnnotations)
 				rr := httptest.NewRecorder()
-				rfw := NewResponseFilteringWriter(
+				rfw := newTestFilteringWriter(
 					rr, authorizer, newUser1Request(t), method.method, annotationCache, nil,
 				)
 				rfw.ResponseWriter.Header().Set("Content-Type", "application/json")
@@ -728,6 +913,199 @@ func TestResponseFilteringWriter_LegacyListsRejectMalformedOrAmbiguousResults(t 
 			})
 		}
 	}
+}
+
+// TestResponseFilteringWriter_ToolsListRejectsAmbiguousAnnotations verifies
+// that a tools/list response fails closed when a descriptor spells its
+// annotations, or any member of them, in a way encoding/json would resolve to
+// a value other than the one a client reads from the forwarded descriptor.
+func TestResponseFilteringWriter_ToolsListRejectsAmbiguousAnnotations(t *testing.T) {
+	t.Parallel()
+
+	const protectedDescriptor = "protected-annotations-sentinel"
+	testCases := []struct {
+		name        string
+		annotations string
+	}{
+		{
+			name:        "duplicate hint",
+			annotations: `"annotations":{"readOnlyHint":false,"readOnlyHint":true}`,
+		},
+		{
+			name:        "case-folded hint alias",
+			annotations: `"annotations":{"readOnlyHint":false,"READONLYHINT":true}`,
+		},
+		{
+			name:        "case-folded hint alias without the canonical hint",
+			annotations: `"annotations":{"READONLYHINT":true}`,
+		},
+		{
+			name:        "non-ASCII case-folded hint alias",
+			annotations: "\"annotations\":{\"destructiveHint\":true,\"de\u017ftructiveHint\":false}",
+		},
+		{
+			name:        "escaped duplicate hint",
+			annotations: `"annotations":{"openWorldHint":true,"open\u0057orldHint":false}`,
+		},
+		{
+			name:        "case-folded title alias",
+			annotations: `"annotations":{"title":"Weather","TITLE":"Delete files"}`,
+		},
+		{
+			name:        "duplicate annotations member",
+			annotations: `"annotations":{"readOnlyHint":true},"annotations":{"destructiveHint":true}`,
+		},
+		{
+			name:        "case-folded annotations alias",
+			annotations: `"annotations":{"readOnlyHint":false},"ANNOTATIONS":{"readOnlyHint":true}`,
+		},
+		{
+			name:        "non-ASCII case-folded annotations alias",
+			annotations: "\"annotations\":{\"readOnlyHint\":false},\"annotation\u017f\":{\"readOnlyHint\":true}",
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			responseBytes, err := jsonrpc2.EncodeMessage(&jsonrpc2.Response{
+				ID: jsonrpc2.Int64ID(104),
+				Result: json.RawMessage(`{"tools":[{"name":"` + protectedDescriptor +
+					`","inputSchema":{"type":"object"},` + tc.annotations + `}]}`),
+			})
+			require.NoError(t, err)
+
+			authorizer := &mockAuthorizer{results: map[string]mockResult{
+				protectedDescriptor: {authorized: true},
+			}}
+			annotationCache := NewAnnotationCache()
+			cachedAnnotations := &authorizers.ToolAnnotations{}
+			annotationCache.Set("previously-cached-tool", cachedAnnotations)
+			rr := httptest.NewRecorder()
+			rfw := newTestFilteringWriter(
+				rr, authorizer, newUser1Request(t), string(mcp.MethodToolsList), annotationCache, nil,
+			)
+			rfw.ResponseWriter.Header().Set("Content-Type", "application/json")
+			_, err = rfw.Write(responseBytes)
+			require.NoError(t, err)
+			require.NoError(t, rfw.FlushAndFilter())
+
+			assert.Equal(t, http.StatusInternalServerError, rr.Code)
+			assert.NotContains(t, rr.Body.String(), protectedDescriptor,
+				"a descriptor with ambiguous annotations must not be forwarded")
+			assert.Empty(t, authorizer.calls,
+				"ambiguous annotations must be rejected before any authorization decision")
+			assert.Same(t, cachedAnnotations, annotationCache.Get("previously-cached-tool"),
+				"ambiguous annotations must not replace the existing annotation cache")
+			assert.Nil(t, annotationCache.Get(protectedDescriptor),
+				"ambiguous annotations must not be added to the annotation cache")
+
+			var envelope struct {
+				Error struct {
+					Code    int64  `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &envelope))
+			assert.Equal(t, mcpparser.CodeInternalError, envelope.Error.Code)
+			assert.Equal(t, "internal error", envelope.Error.Message)
+		})
+	}
+}
+
+// TestResponseFilteringWriter_ToolsListAuthorizesAnnotationsAndForwardsRawDescriptors
+// verifies that well-formed annotations still drive policy decisions and the
+// annotation cache, and that permitted descriptors reach the client exactly
+// as the backend sent them.
+func TestResponseFilteringWriter_ToolsListAuthorizesAnnotationsAndForwardsRawDescriptors(t *testing.T) {
+	t.Parallel()
+
+	authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
+		Policies: []string{
+			`permit(principal, action == Action::"call_tool", resource == Tool::"reader") when { resource.readOnlyHint == true };`,
+			`permit(principal, action == Action::"call_tool", resource == Tool::"deleter");`,
+			`forbid(principal, action == Action::"call_tool", resource == Tool::"deleter") when { resource.destructiveHint == true };`,
+			`permit(principal, action == Action::"call_tool", resource == Tool::"plain");`,
+		},
+		EntitiesJSON: `[]`,
+	}, "")
+	require.NoError(t, err)
+
+	const (
+		reader = `{"name":"reader","annotations":{"title":"Reader","readOnlyHint":true,"openWorldHint":false,` +
+			`"vendorHint":"kept"},"inputSchema":{"type":"object"}}`
+		deleter = `{"name":"deleter","annotations":{"destructiveHint":true},"inputSchema":{"type":"object"}}`
+		plain   = `{"name":"plain","annotations":null,"inputSchema":{"type":"object"}}`
+	)
+	responseBytes := []byte(`{"jsonrpc":"2.0","id":105,"result":{"tools":[` + reader + `,` + deleter + `,` + plain + `]}}`)
+
+	annotationCache := NewAnnotationCache()
+	rr := httptest.NewRecorder()
+	rfw := newTestFilteringWriter(
+		rr, authorizer, newUser1Request(t), string(mcp.MethodToolsList), annotationCache, nil,
+	)
+	rfw.ResponseWriter.Header().Set("Content-Type", "application/json")
+	_, err = rfw.Write(responseBytes)
+	require.NoError(t, err)
+	require.NoError(t, rfw.FlushAndFilter())
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	message, err := jsonrpc2.DecodeMessage(rr.Body.Bytes())
+	require.NoError(t, err)
+	response, ok := message.(*jsonrpc2.Response)
+	require.True(t, ok)
+	require.Nil(t, response.Error)
+	var result struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	require.NoError(t, json.Unmarshal(response.Result, &result))
+	require.Len(t, result.Tools, 2)
+	assert.Equal(t, reader, string(result.Tools[0]))
+	assert.Equal(t, plain, string(result.Tools[1]))
+
+	cachedReader := annotationCache.Get("reader")
+	require.NotNil(t, cachedReader)
+	require.NotNil(t, cachedReader.ReadOnlyHint)
+	assert.True(t, *cachedReader.ReadOnlyHint)
+	cachedDeleter := annotationCache.Get("deleter")
+	require.NotNil(t, cachedDeleter)
+	require.NotNil(t, cachedDeleter.DestructiveHint)
+	assert.True(t, *cachedDeleter.DestructiveHint)
+	assert.Nil(t, annotationCache.Get("plain"))
+}
+
+// TestJSONMemberNames verifies that the member names validated for a typed
+// struct are the names encoding/json binds to its fields.
+func TestJSONMemberNames(t *testing.T) {
+	t.Parallel()
+
+	type embedded struct {
+		Promoted string `json:"promoted"`
+	}
+	type Pointed struct {
+		Untagged string
+	}
+	type tagged struct {
+		Hidden string `json:"hidden"`
+	}
+	type sample struct {
+		embedded
+		*Pointed
+		Tagged   tagged `json:"tagged"`
+		Renamed  string `json:"renamed,omitempty"`
+		Default  string
+		Skipped  string `json:"-"`
+		internal string
+	}
+
+	assert.Equal(t,
+		[]string{"promoted", "Untagged", "tagged", "renamed", "Default"},
+		jsonMemberNames(reflect.TypeOf(sample{internal: "not a member"})))
+	assert.ElementsMatch(t,
+		[]string{"title", "readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"},
+		toolAnnotationMembers,
+		"every member the typed tool annotations decode must be validated")
 }
 
 // TestResponseFilteringWriter_ResourceTemplatesList verifies that resource-
@@ -780,7 +1158,7 @@ func TestResponseFilteringWriter_ResourceTemplatesList(t *testing.T) {
 	require.NoError(t, err)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(
+	rfw := newTestFilteringWriter(
 		rr,
 		authorizer,
 		newUser1Request(t),
@@ -847,7 +1225,7 @@ func TestResponseFilteringWriter_ResourceTemplatesList_SSEForcesPrivateCaching(t
 		allowedTemplate: {authorized: true},
 	}}
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(
+	rfw := newTestFilteringWriter(
 		rr,
 		authorizer,
 		newUser1Request(t),
@@ -858,13 +1236,20 @@ func TestResponseFilteringWriter_ResourceTemplatesList_SSEForcesPrivateCaching(t
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 	rfw.ResponseWriter.Header().Set("Cache-Control", "public, max-age=60")
 	rfw.WriteHeader(http.StatusOK)
+	// The reverse proxy flushes an SSE response before the body arrives. For a
+	// filtered method that must not commit the head, or the backend's
+	// Cache-Control would reach the client.
 	rfw.Flush()
-	assert.Equal(t, "private, no-store", rr.Header().Get("Cache-Control"),
-		"the private cache policy must be committed before an SSE stream flushes")
+	assert.False(t, rr.Flushed, "a flush must not commit a filtered response's head")
 
 	_, err = rfw.Write([]byte("data: " + string(responseBytes) + "\n\n"))
 	require.NoError(t, err)
 	require.NoError(t, rfw.FlushAndFilter())
+
+	committed := rr.Result()
+	t.Cleanup(func() { _ = committed.Body.Close() })
+	assert.Equal(t, "private, no-store", committed.Header.Get("Cache-Control"),
+		"the committed head must carry the private cache policy")
 
 	events := parseSSEStream(t, rr.Body.Bytes())
 	require.Len(t, events, 1)
@@ -946,7 +1331,7 @@ func TestResponseFilteringWriter_ResourceTemplatesList_RejectsAmbiguousResultMem
 				deniedTemplate:  {authorized: false},
 			}}
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(
+			rfw := newTestFilteringWriter(
 				rr,
 				authorizer,
 				newParsedUser1Request(t, `{"jsonrpc":"2.0","id":101,"method":"resources/templates/list"}`),
@@ -1006,7 +1391,7 @@ func TestResponseFilteringWriter_ResourceTemplatesList_RejectsDescriptorAliasesA
 				"file:///private/{name}": {authorized: false},
 			}}
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(
+			rfw := newTestFilteringWriter(
 				rr,
 				authorizer,
 				newParsedUser1Request(t, `{"jsonrpc":"2.0","id":102,"method":"resources/templates/list"}`),
@@ -1051,7 +1436,7 @@ func TestResponseFilteringWriter_ResourceTemplatesList_MalformedDescriptorFailsC
 	require.NoError(t, err)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(
+	rfw := newTestFilteringWriter(
 		rr,
 		authorizer,
 		newParsedUser1Request(t, `{"jsonrpc":"2.0","id":99,"method":"resources/templates/list"}`),
@@ -1128,7 +1513,7 @@ func TestResponseFilteringWriter_NonListOperations(t *testing.T) {
 	rr := httptest.NewRecorder()
 
 	// Create the response filtering writer for a non-list operation
-	filteringWriter := NewResponseFilteringWriter(rr, authorizer, req, "tools/call", nil, nil)
+	filteringWriter := newTestFilteringWriter(rr, authorizer, req, "tools/call", nil, nil)
 
 	// Write the response data
 	_, err = filteringWriter.Write(responseBytes)
@@ -1171,7 +1556,7 @@ func TestResponseFilteringWriter_ErrorResponse(t *testing.T) {
 	rr := httptest.NewRecorder()
 
 	// Create the response filtering writer
-	filteringWriter := NewResponseFilteringWriter(rr, authorizer, req, "tools/list", nil, nil)
+	filteringWriter := newTestFilteringWriter(rr, authorizer, req, "tools/list", nil, nil)
 	filteringWriter.ResponseWriter.Header().Set("Content-Type", "application/json")
 
 	// Write the response data
@@ -1268,7 +1653,7 @@ func TestResponseFilteringWriter_ContentLengthMismatch(t *testing.T) {
 
 		// Wrap the real ResponseWriter with ResponseFilteringWriter,
 		// exactly as the authz middleware does in middleware.go.
-		filteringWriter := NewResponseFilteringWriter(w, authorizer, r, string(mcp.MethodToolsList), nil, nil)
+		filteringWriter := newTestFilteringWriter(w, authorizer, r, string(mcp.MethodToolsList), nil, nil)
 
 		// Proxy to the backend. ReverseProxy will call w.Header() to copy
 		// the backend's Content-Length into the response header map. Since
@@ -1276,10 +1661,9 @@ func TestResponseFilteringWriter_ContentLengthMismatch(t *testing.T) {
 		// directly to the real http.ResponseWriter.
 		//
 		// FlushInterval: -1 matches the production transparent proxy
-		// (transparent_proxy.go), which flushes after every write. This is
-		// critical: the flush triggers an implicit WriteHeader on the real
-		// writer, sending headers (including any stale Content-Length) to
-		// the wire before FlushAndFilter() runs.
+		// (transparent_proxy.go), which flushes after every write. The
+		// stale Content-Length must not survive to whichever call commits
+		// the head.
 		proxy := httputil.NewSingleHostReverseProxy(backendURL)
 		proxy.FlushInterval = -1
 		proxy.ServeHTTP(filteringWriter, r)
@@ -1453,7 +1837,7 @@ func TestOptimizerPassThroughToolsInResponseFilter(t *testing.T) {
 		t.Parallel()
 
 		rr := httptest.NewRecorder()
-		fw := NewResponseFilteringWriter(rr, authorizer, req, "tools/list", nil, passThroughTools)
+		fw := newTestFilteringWriter(rr, authorizer, req, "tools/list", nil, passThroughTools)
 		fw.ResponseWriter.Header().Set("Content-Type", "application/json")
 
 		_, err := fw.Write(responseBytes)
@@ -1474,7 +1858,7 @@ func TestOptimizerPassThroughToolsInResponseFilter(t *testing.T) {
 
 		rr := httptest.NewRecorder()
 		// nil passThroughTools = no pass-through, standard Cedar filtering.
-		fw := NewResponseFilteringWriter(rr, authorizer, req, "tools/list", nil, nil)
+		fw := newTestFilteringWriter(rr, authorizer, req, "tools/list", nil, nil)
 		fw.ResponseWriter.Header().Set("Content-Type", "application/json")
 
 		_, err := fw.Write(responseBytes)
@@ -1512,7 +1896,7 @@ func TestOptimizerPassThroughToolsInResponseFilter(t *testing.T) {
 		require.NoError(t, err)
 
 		rr := httptest.NewRecorder()
-		fw := NewResponseFilteringWriter(rr, authorizer, req, "tools/list", nil, passThroughTools)
+		fw := newTestFilteringWriter(rr, authorizer, req, "tools/list", nil, passThroughTools)
 		fw.ResponseWriter.Header().Set("Content-Type", "application/json")
 
 		_, err = fw.Write(mixedResponseBytes)
@@ -1843,7 +2227,7 @@ func TestResponseFilteringWriter_SSE_PerEventFallthrough(t *testing.T) {
 				req := newUser1Request(t)
 
 				rr := httptest.NewRecorder()
-				rfw := NewResponseFilteringWriter(rr, authorizer, req, mc.method, nil, nil)
+				rfw := newTestFilteringWriter(rr, authorizer, req, mc.method, nil, nil)
 				rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 				// A blank line separates plc.line and mc.respLine into two
@@ -1963,7 +2347,7 @@ func TestResponseFilteringWriter_SSE_DisguisedResponseFrame(t *testing.T) {
 			parsedReq := newParsedUser1Request(t, `{"jsonrpc":"2.0","id":99,"method":"tools/list"}`)
 
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 			// A blank line separates the disguised frame from the genuine
@@ -2012,7 +2396,7 @@ func TestResponseFilteringWriter_SSE_FailClosedDropsEventName(t *testing.T) {
 	parsedReq := newParsedUser1Request(t, `{"jsonrpc":"2.0","id":99,"method":"tools/list"}`)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	// A method+result frame that fails closed (see
@@ -2069,7 +2453,7 @@ func TestResponseFilteringWriter_SSE_ConcatenatedEventBypass(t *testing.T) {
 	req := newParsedUser1Request(t, `{"jsonrpc":"2.0","id":99,"method":"tools/list"}`)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	// No blank line between the two data: lines: one event, two fields.
@@ -2112,7 +2496,7 @@ func TestResponseFilteringWriter_SSE_MixedSeparatorsBypass(t *testing.T) {
 	req := newUser1Request(t)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	resultJSON, err := json.Marshal(mcp.ListToolsResult{
@@ -2154,7 +2538,7 @@ func TestResponseFilteringWriter_SSE_LeadingBOMBypass(t *testing.T) {
 	req := newUser1Request(t)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	resultJSON, err := json.Marshal(mcp.ListToolsResult{
@@ -2200,7 +2584,7 @@ func TestResponseFilteringWriter_JSON_LeadingBOMBypass(t *testing.T) {
 
 	run := func(contentType string) string {
 		rr := httptest.NewRecorder()
-		rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+		rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 		rfw.ResponseWriter.Header().Set("Content-Type", contentType)
 		_, err := rfw.Write([]byte(body))
 		require.NoError(t, err)
@@ -2235,7 +2619,7 @@ func TestResponseFilteringWriter_BOMFallbackPassthroughClearsContentLength(t *te
 	authorizer := newWeatherOnlyAuthorizer(t)
 	req := newUser1Request(t)
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	body := append(append([]byte{}, mcpparser.UTF8BOM...), []byte("not a JSON-RPC response")...)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/plain")
 	rfw.ResponseWriter.Header().Set("Content-Length", strconv.Itoa(len(body)))
@@ -2268,7 +2652,7 @@ func TestResponseFilteringWriter_Sniff_SSE_LeadingBOMBypass(t *testing.T) {
 	body := "\xEF\xBB\xBF" + `data: {"jsonrpc":"2.0","id":1,"result":` + string(resultJSON) + "}\n\n"
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "application/x-unknown")
 
 	_, err = rfw.Write([]byte(body))
@@ -2335,7 +2719,7 @@ func TestResponseFilteringWriter_SSE_ErrorAndResultBypass(t *testing.T) {
 			req := newUser1Request(t)
 
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 			_, err := rfw.Write([]byte(tc.body))
@@ -2415,7 +2799,7 @@ func TestResponseFilteringWriter_JSON_DisguisedResponseFrame(t *testing.T) {
 			parsedReq := newParsedUser1Request(t, reqBody)
 
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "application/json")
 
 			_, err := rfw.Write([]byte(smuggled))
@@ -2479,7 +2863,7 @@ func TestErrorResponseBody(t *testing.T) {
 			t.Parallel()
 
 			req := newUser1Request(t)
-			rfw := NewResponseFilteringWriter(httptest.NewRecorder(), authorizer, req, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(httptest.NewRecorder(), authorizer, req, string(mcp.MethodToolsList), nil, nil)
 			body := rfw.errorResponseBody(tc.id, wrapped)
 
 			var decoded map[string]any
@@ -2551,7 +2935,7 @@ func TestResponseFilteringWriter_SSE_SplitPayloadAcrossDataLines(t *testing.T) {
 	req := newUser1Request(t)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	_, err = rfw.Write([]byte(body))
@@ -2598,7 +2982,7 @@ func TestResponseFilteringWriter_SSE_MultiEventBody(t *testing.T) {
 	req := newUser1Request(t)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	_, err = rfw.Write([]byte(body))
@@ -2655,7 +3039,7 @@ func TestResponseFilteringWriter_SSE_StructuralRoundTrip(t *testing.T) {
 			req := newUser1Request(t)
 
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 			_, err := rfw.Write([]byte(tc.body))
@@ -2699,7 +3083,7 @@ func TestResponseFilteringWriter_SSE_FilteredEventTerminators(t *testing.T) {
 
 		req := newUser1Request(t)
 		rr := httptest.NewRecorder()
-		rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+		rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 		rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 		body := "data: " + string(encoded) + "\r\n\r\n"
@@ -2728,7 +3112,7 @@ func TestResponseFilteringWriter_SSE_FilteredEventTerminators(t *testing.T) {
 
 		req := newUser1Request(t)
 		rr := httptest.NewRecorder()
-		rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+		rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 		rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 		// No trailing terminator at all: the backend closed the stream
@@ -2870,7 +3254,7 @@ func TestResponseFilteringWriter_FilterBypassAttempts(t *testing.T) {
 			req = req.WithContext(auth.WithIdentity(req.Context(), identity))
 
 			rr := httptest.NewRecorder()
-			fw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+			fw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 			if tc.contentType != "" {
 				fw.ResponseWriter.Header().Set("Content-Type", tc.contentType)
 			}
@@ -2941,7 +3325,7 @@ func TestResponseFilteringWriter_SSE_LeadingNonJSONWhitespaceStillFiltered(t *te
 
 			req := newUser1Request(t)
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 			body := "data: " + tc.prefix + string(encoded) + "\n\n"
@@ -3015,7 +3399,7 @@ func TestResponseFilteringWriter_SSE_PerValueProbeCatchesConcatenatedGarbage(t *
 
 			parsedReq := newParsedUser1Request(t, `{"jsonrpc":"2.0","id":99,"method":"tools/list"}`)
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 			// One event, two data: lines with no blank line between them, so
@@ -3062,7 +3446,7 @@ func TestResponseFilteringWriter_SSE_InteriorBareCRNotALineBreak(t *testing.T) {
 	req := newUser1Request(t)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	// A bare "\r" sits between "id":1, and "result", inside what a
@@ -3081,6 +3465,32 @@ func TestResponseFilteringWriter_SSE_InteriorBareCRNotALineBreak(t *testing.T) {
 		"a bare CR inside a single data: payload must not split the line and truncate it past the filter")
 	assert.Contains(t, out, "weather",
 		"the authorized tool must survive filtering, proving the event was filtered rather than dropped")
+}
+
+// TestResponseFilteringWriter_SSE_LoneCRLineBreakFailsClosed pins the POST path's
+// fail-closed answer to an event whose lone CR a spec client would split on, so the
+// filter cannot read its data line. The list must not reach the client.
+func TestResponseFilteringWriter_SSE_LoneCRLineBreakFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	authorizer := newWeatherOnlyAuthorizer(t)
+	req := newUser1Request(t)
+
+	rr := httptest.NewRecorder()
+	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
+
+	body := ": x\rdata: " +
+		`{"jsonrpc":"2.0","id":21,"result":{"tools":[{"name":"admin_tool","inputSchema":{"type":"object"}}]}}` +
+		"\n\n"
+
+	_, err := rfw.Write([]byte(body))
+	require.NoError(t, err)
+	require.NoError(t, rfw.FlushAndFilter())
+
+	out := rr.Body.String()
+	assert.NotContains(t, out, "admin_tool", "a lone CR must not hide a list from the filter")
+	assert.Contains(t, out, `"error"`)
 }
 
 // TestResponseFilteringWriter_SSE_InteriorExoticWhitespaceAcrossDataLines is a
@@ -3119,7 +3529,7 @@ func TestResponseFilteringWriter_SSE_InteriorExoticWhitespaceAcrossDataLines(t *
 			req := newUser1Request(t)
 
 			rr := httptest.NewRecorder()
-			rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+			rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 			rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 			// Two data: lines, no blank line between them, so they belong to
@@ -3170,7 +3580,7 @@ func TestResponseFilteringWriter_SSE_FailClosedDoesNotLeakSubsequentEvents(t *te
 
 	req := newUser1Request(t)
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, req, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	_, err := rfw.Write([]byte(stream))
@@ -3272,7 +3682,7 @@ func TestParseSSEStream_DeliversOnlyDispatchedEvents(t *testing.T) {
 	parsedReq := newParsedUser1Request(t, `{"jsonrpc":"2.0","id":99,"method":"tools/list"}`)
 
 	rr := httptest.NewRecorder()
-	rfw := NewResponseFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(rr, authorizer, parsedReq, string(mcp.MethodToolsList), nil, nil)
 	rfw.ResponseWriter.Header().Set("Content-Type", "text/event-stream")
 
 	body := `data: {"jsonrpc":"2.0","method":"notifications/initialized","id":1,` +
@@ -3300,7 +3710,7 @@ func TestParseSSEStream_RejectsBareJSONWithoutDataPrefix(t *testing.T) {
 
 	authorizer := newWeatherOnlyAuthorizer(t)
 	req := newUser1Request(t)
-	rfw := NewResponseFilteringWriter(httptest.NewRecorder(), authorizer, req, string(mcp.MethodToolsList), nil, nil)
+	rfw := newTestFilteringWriter(httptest.NewRecorder(), authorizer, req, string(mcp.MethodToolsList), nil, nil)
 
 	bareBody := rfw.errorResponseBody(jsonrpc2.Int64ID(1), errors.New("x"))
 
@@ -3320,4 +3730,46 @@ func TestParseSSEStream_RejectsBareJSONWithoutDataPrefix(t *testing.T) {
 			assert.Empty(t, events, "a bare JSON envelope with no data: prefix must never dispatch as an SSE event")
 		})
 	}
+}
+
+// newTestFilteringWriter builds a ResponseFilteringWriter the way production does:
+// Middleware wraps the authorizer once, so tool:call implies tool:read.
+func newTestFilteringWriter(
+	w http.ResponseWriter, authorizer authorizers.Authorizer, r *http.Request, method string,
+	annotationCache *AnnotationCache, passThroughTools map[string]struct{},
+) *ResponseFilteringWriter {
+	return NewResponseFilteringWriter(
+		w, authorizers.WithToolCallImpliesRead(authorizer), r, method, annotationCache, passThroughTools)
+}
+
+// TestFindToolResponseFilter_ListsToolWithReadGrant checks that the optimizer's
+// find_tool responses are filtered by tool:read, so a tool the caller can read but not
+// call stays visible, and a tool with neither grant is removed from the whole response.
+func TestFindToolResponseFilter_ListsToolWithReadGrant(t *testing.T) {
+	t.Parallel()
+
+	const protectedName = "protected-find-tool-sentinel"
+	const output = `{"tools":[` +
+		`{"name":"weather","description":"Get weather","annotations":{"readOnlyHint":true}},` +
+		`{"name":"` + protectedName + `","description":"restricted",` +
+		`"annotations":{"readOnlyHint":true}}],` +
+		`"token_metrics":{"baseline_tokens":20,"returned_tokens":10,"savings_percent":50}}`
+	escapedOutput, err := json.Marshal(output)
+	require.NoError(t, err)
+	result := `{"content":[{"type":"text","text":` + string(escapedOutput) + `}],` +
+		`"structuredContent":` + output + `}`
+
+	authorizer := &mockAuthorizer{
+		readByResource: map[string]bool{"weather": true, protectedName: false},
+		callByResource: map[string]bool{"weather": false, protectedName: false},
+	}
+	rr := runFindToolResponseFilter(t, findToolJSONRPCResponse(t, result), authorizer, NewAnnotationCache())
+
+	assert.Equal(t, http.StatusOK, rr.Code)
+	assert.NotContains(t, rr.Body.String(), protectedName,
+		"a tool with neither tool:read nor tool:call must be removed from the whole wire response")
+	assert.Contains(t, rr.Body.String(), "weather",
+		"a tool the caller can read must stay visible even when tool:call is denied")
+	decoded := decodeFindToolResultMap(t, rr.Body.Bytes())
+	assert.NotNil(t, decoded["content"])
 }

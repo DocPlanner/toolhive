@@ -21,6 +21,7 @@ import (
 	pkgauth "github.com/stacklok/toolhive/pkg/auth"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamtoken"
 	upstreamtokenmocks "github.com/stacklok/toolhive/pkg/auth/upstreamtoken/mocks"
+	"github.com/stacklok/toolhive/pkg/authserver/claimnames"
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
@@ -114,9 +115,9 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 			GetAllUpstreamCredentials(gomock.Any(), "session-abc").
 			Return(map[string]upstreamtoken.UpstreamCredential{
 				"google": {AccessToken: "gcp-access-token", IDToken: "gcp-id-token"},
-			}, []string(nil), nil)
+			}, map[string]error(nil), nil)
 
-		authMw, _, err := newOIDCAuthMiddleware(t.Context(), oidcCfg, reader, nil, "", "")
+		authMw, _, err := newOIDCAuthMiddleware(t.Context(), oidcCfg, reader, nil, "", "", nil)
 		require.NoError(t, err, "middleware creation should succeed with non-nil reader")
 		require.NotNil(t, authMw)
 
@@ -126,11 +127,11 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 		}))
 
 		token := signJWT(t, privateKey, jwt.MapClaims{
-			"iss":                                issuer,
-			"aud":                                "test-audience",
-			"sub":                                "test-user",
-			"exp":                                time.Now().Add(time.Hour).Unix(),
-			upstreamtoken.TokenSessionIDClaimKey: "session-abc",
+			"iss":                        issuer,
+			"aud":                        "test-audience",
+			"sub":                        "test-user",
+			"exp":                        time.Now().Add(time.Hour).Unix(),
+			claimnames.TokenSessionIDKey: "session-abc",
 		})
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
@@ -154,7 +155,11 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 		reader.EXPECT().
 			GetAllUpstreamCredentials(gomock.Any(), "session-abc").
-			Return(map[string]upstreamtoken.UpstreamCredential{}, []string(nil), nil)
+			// Another provider's token is present, so upstream's "no upstream token at
+			// all" 401 (#6846) does not apply; only the required-provider check does.
+			Return(map[string]upstreamtoken.UpstreamCredential{
+				"github": {AccessToken: "gh-tok"},
+			}, map[string]error(nil), nil)
 
 		// The required provider comes from authz.primaryUpstreamProvider.
 		authMw, _, _, err := NewIncomingAuthMiddleware(t.Context(), &config.IncomingAuthConfig{
@@ -167,11 +172,11 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 		nextCalled := false
 		handler := authMw(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) { nextCalled = true }))
 		token := signJWT(t, privateKey, jwt.MapClaims{
-			"iss":                                issuer,
-			"aud":                                "test-audience",
-			"sub":                                "test-user",
-			"exp":                                time.Now().Add(time.Hour).Unix(),
-			upstreamtoken.TokenSessionIDClaimKey: "session-abc",
+			"iss":                        issuer,
+			"aud":                        "test-audience",
+			"sub":                        "test-user",
+			"exp":                        time.Now().Add(time.Hour).Unix(),
+			claimnames.TokenSessionIDKey: "session-abc",
 		})
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -186,7 +191,7 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 	t.Run("upstream tokens nil when reader is nil", func(t *testing.T) {
 		t.Parallel()
 
-		authMw, _, err := newOIDCAuthMiddleware(t.Context(), oidcCfg, nil, nil, "", "")
+		authMw, _, err := newOIDCAuthMiddleware(t.Context(), oidcCfg, nil, nil, "", "", nil)
 		require.NoError(t, err)
 		require.NotNil(t, authMw)
 
@@ -196,11 +201,11 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 		}))
 
 		token := signJWT(t, privateKey, jwt.MapClaims{
-			"iss":                                issuer,
-			"aud":                                "test-audience",
-			"sub":                                "test-user",
-			"exp":                                time.Now().Add(time.Hour).Unix(),
-			upstreamtoken.TokenSessionIDClaimKey: "session-abc",
+			"iss":                        issuer,
+			"aud":                        "test-audience",
+			"sub":                        "test-user",
+			"exp":                        time.Now().Add(time.Hour).Unix(),
+			claimnames.TokenSessionIDKey: "session-abc",
 		})
 
 		req := httptest.NewRequest(http.MethodGet, "/test", nil)
@@ -224,7 +229,7 @@ func TestNewOIDCAuthMiddleware_UpstreamTokenReaderWiring(t *testing.T) {
 		reader := upstreamtokenmocks.NewMockTokenReader(ctrl)
 		// No EXPECT -- reader should not be called when tsid is absent.
 
-		authMw, _, err := newOIDCAuthMiddleware(t.Context(), oidcCfg, reader, nil, "", "")
+		authMw, _, err := newOIDCAuthMiddleware(t.Context(), oidcCfg, reader, nil, "", "", nil)
 		require.NoError(t, err)
 		require.NotNil(t, authMw)
 
