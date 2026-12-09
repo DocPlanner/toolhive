@@ -20,9 +20,14 @@ package registration
 import (
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
 
-	"github.com/go-jose/go-jose/v3"
+	"github.com/go-jose/go-jose/v4"
+	"github.com/ory/fosite"
 
+	"github.com/stacklok/toolhive/pkg/authserver/internal/fositejose"
 	servercrypto "github.com/stacklok/toolhive/pkg/authserver/server/crypto"
 	"github.com/stacklok/toolhive/pkg/oauthproto"
 )
@@ -70,6 +75,9 @@ const (
 	// MaxRedirectURICount is the maximum number of redirect URIs allowed per client.
 	MaxRedirectURICount = 10
 
+	// maxInlineJWKSKeys limits the number of keys validated for private_key_jwt registration.
+	maxInlineJWKSKeys = 10
+
 	// MaxClientNameLength is the maximum allowed length for a client name.
 	MaxClientNameLength = 256
 
@@ -79,6 +87,34 @@ const (
 	// human-oriented identifier and the same ballpark DoS concerns apply.
 	MaxSoftwareIDLength = 256
 )
+
+// ValidateClientName rejects client names longer than MaxClientNameLength
+// characters (counted in runes, matching the CRD's maxLength semantics) and
+// names that would reach an upstream authorization screen verbatim with
+// control or format runes (newlines, NUL, bidi overrides, zero-width
+// characters) or with leading or trailing whitespace, including
+// whitespace-only names that would display blank.
+// It mirrors the consent page's displayClientName stripping
+// (pkg/authserver/server/handlers) as a rejection instead of a silent
+// strip, so a bad value fails fast at admission, reconcile, and run-config
+// time. An empty name is valid: it selects the default client name.
+func ValidateClientName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if l := utf8.RuneCountInString(name); l > MaxClientNameLength {
+		return fmt.Errorf("must be at most %d characters", MaxClientNameLength)
+	}
+	if strings.TrimSpace(name) != name {
+		return fmt.Errorf("must not have leading or trailing whitespace")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("must not contain control or format characters")
+		}
+	}
+	return nil
+}
 
 // DCRError represents an OAuth 2.0 Dynamic Client Registration error
 // response per RFC 7591 Section 3.2.2.
@@ -91,12 +127,13 @@ type DCRError struct {
 }
 
 // defaultGrantTypes are the default grant types for registered clients.
-var defaultGrantTypes = []string{"authorization_code", "refresh_token"}
+var defaultGrantTypes = []string{oauthproto.GrantTypeAuthorizationCode, oauthproto.GrantTypeRefreshToken}
 
 // allowedGrantTypes defines the grant types permitted for public clients.
 var allowedGrantTypes = map[string]bool{
-	"authorization_code": true,
-	"refresh_token":      true,
+	oauthproto.GrantTypeAuthorizationCode: true,
+	oauthproto.GrantTypeRefreshToken:      true,
+	oauthproto.GrantTypeDeviceCode:        true,
 }
 
 // defaultResponseTypes are the default response types for registered clients.
@@ -134,7 +171,8 @@ func ValidateDCRRequest(
 		return nil, dcrErr
 	}
 
-	if len(req.RedirectURIs) == 0 && authMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
+	if len(req.RedirectURIs) == 0 && authMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT &&
+		!isDeviceCodeOnlyRequest(req.GrantTypes) {
 		return nil, &DCRError{
 			Error:            DCRErrorInvalidRedirectURI,
 			ErrorDescription: "redirect_uris is required",
@@ -184,7 +222,7 @@ func ValidateDCRRequest(
 	}
 
 	// 7. Validate/default response_types
-	responseTypes, err := validateResponseTypes(req.ResponseTypes, authMethod)
+	responseTypes, err := validateResponseTypes(req.ResponseTypes, authMethod, grantTypes)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +381,24 @@ func ValidateConfidentialRedirectURIs(redirectURIs []string, authMethod string) 
 	return nil
 }
 
+// ValidatePrivateKeyJWTClientKeys checks persisted private_key_jwt metadata before
+// fosite can use it for signature verification. This also rejects registrations
+// made before the key-size and JWKS limits were introduced. It returns nil for
+// clients that do not use private_key_jwt.
+func ValidatePrivateKeyJWTClientKeys(client fosite.Client) *DCRError {
+	c, ok := client.(fosite.OpenIDConnectClient)
+	if !ok || c.GetTokenEndpointAuthMethod() != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
+		return nil
+	}
+	return validatePrivateKeyJWTMetadata(&oauthproto.DynamicClientRegistrationRequest{
+		JWKS:                        fositejose.FromFositeKeySet(c.GetJSONWebKeys()),
+		TokenEndpointAuthSigningAlg: c.GetTokenEndpointAuthSigningAlgorithm(),
+	}, oauthproto.TokenEndpointAuthMethodPrivateKeyJWT)
+}
+
+// validatePrivateKeyJWTMetadata is also run against stored clients on every
+// load (ValidatePrivateKeyJWTClientKeys), so tightening it revokes existing
+// private_key_jwt registrations that no longer pass.
 func validatePrivateKeyJWTMetadata(req *oauthproto.DynamicClientRegistrationRequest, authMethod string) *DCRError {
 	if authMethod != oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		return nil
@@ -350,18 +406,30 @@ func validatePrivateKeyJWTMetadata(req *oauthproto.DynamicClientRegistrationRequ
 	if req.JWKSURI != "" {
 		return &DCRError{Error: DCRErrorInvalidClientMetadata, ErrorDescription: "jwks_uri is not supported; provide inline jwks"}
 	}
-	if req.JWKS == nil || len(req.JWKS.Keys) == 0 {
+	return validatePrivateKeyJWTKeySet(req.JWKS, req.TokenEndpointAuthSigningAlg)
+}
+
+// validatePrivateKeyJWTKeySet is the key check shared by DCR registrations and
+// operator-configured private_key_jwt clients.
+func validatePrivateKeyJWTKeySet(jwks *jose.JSONWebKeySet, algorithm string) *DCRError {
+	if jwks == nil || len(jwks.Keys) == 0 {
 		return &DCRError{Error: DCRErrorInvalidClientMetadata, ErrorDescription: "private_key_jwt requires a non-empty inline jwks"}
 	}
-	if !supportedSigningAlgorithm(req.TokenEndpointAuthSigningAlg) {
+	if len(jwks.Keys) > maxInlineJWKSKeys {
+		return &DCRError{
+			Error:            DCRErrorInvalidClientMetadata,
+			ErrorDescription: fmt.Sprintf("too many inline jwks keys (maximum %d)", maxInlineJWKSKeys),
+		}
+	}
+	if !supportedSigningAlgorithm(algorithm) {
 		return &DCRError{
 			Error:            DCRErrorInvalidClientMetadata,
 			ErrorDescription: "token_endpoint_auth_signing_alg is missing or unsupported",
 		}
 	}
 	matching := false
-	for i := range req.JWKS.Keys {
-		keyMatches, dcrErr := validatePrivateKeyJWTKey(&req.JWKS.Keys[i], req.TokenEndpointAuthSigningAlg)
+	for i := range jwks.Keys {
+		keyMatches, dcrErr := validatePrivateKeyJWTKey(&jwks.Keys[i], algorithm)
 		if dcrErr != nil {
 			return dcrErr
 		}
@@ -415,7 +483,30 @@ func supportedSigningAlgorithm(alg string) bool {
 	return slices.Contains(SupportedSigningAlgorithms(), alg)
 }
 
+// isDeviceCodeOnlyRequest reports whether the requested grant_types are
+// exactly {device_code} or {device_code, refresh_token}. RFC 8628 device
+// flow clients never receive a redirect and have no authorize-endpoint
+// response_type, so a request matching this carves out of the
+// authorization_code-shaped requirements the same way private_key_jwt
+// registrations do. Mixing device_code into an authorization_code
+// registration is intentionally NOT covered here -- such a request must
+// still satisfy the ordinary authorization_code requirements below.
+func isDeviceCodeOnlyRequest(grantTypes []string) bool {
+	if !slices.Contains(grantTypes, oauthproto.GrantTypeDeviceCode) {
+		return false
+	}
+	for _, gt := range grantTypes {
+		if gt != oauthproto.GrantTypeDeviceCode && gt != oauthproto.GrantTypeRefreshToken {
+			return false
+		}
+	}
+	return true
+}
+
+// validateGrantTypes deduplicates before validating, so the stored list is
+// bounded by allowedGrantTypes rather than by the request body size.
 func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRError) {
+	grantTypes = dedupe(grantTypes)
 	if authMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		if len(grantTypes) == 0 {
 			return []string{oauthproto.GrantTypeTokenExchange}, nil
@@ -426,14 +517,25 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 				ErrorDescription: "private_key_jwt registrations require exactly the token exchange grant",
 			}
 		}
-		return append([]string(nil), grantTypes...), nil
+		return grantTypes, nil
+	}
+	if isDeviceCodeOnlyRequest(grantTypes) {
+		for _, gt := range grantTypes {
+			if !allowedGrantTypes[gt] {
+				return nil, &DCRError{
+					Error:            DCRErrorInvalidClientMetadata,
+					ErrorDescription: "unsupported grant_type: " + gt,
+				}
+			}
+		}
+		return grantTypes, nil
 	}
 	if len(grantTypes) == 0 {
-		grantTypes = defaultGrantTypes
+		return slices.Clone(defaultGrantTypes), nil
 	}
 	// Require authorization_code explicitly - provides a clearer error for the
 	// "refresh_token only" case that would otherwise pass the allowlist.
-	if !slices.Contains(grantTypes, "authorization_code") {
+	if !slices.Contains(grantTypes, oauthproto.GrantTypeAuthorizationCode) {
 		return nil, &DCRError{
 			Error:            DCRErrorInvalidClientMetadata,
 			ErrorDescription: "grant_types must include 'authorization_code'",
@@ -450,7 +552,10 @@ func validateGrantTypes(grantTypes []string, authMethod string) ([]string, *DCRE
 	return grantTypes, nil
 }
 
-func validateResponseTypes(responseTypes []string, authMethod string) ([]string, *DCRError) {
+// validateResponseTypes deduplicates before validating, for the same reason
+// as validateGrantTypes.
+func validateResponseTypes(responseTypes []string, authMethod string, grantTypes []string) ([]string, *DCRError) {
+	responseTypes = dedupe(responseTypes)
 	if authMethod == oauthproto.TokenEndpointAuthMethodPrivateKeyJWT {
 		if len(responseTypes) != 0 {
 			return nil, &DCRError{
@@ -460,8 +565,17 @@ func validateResponseTypes(responseTypes []string, authMethod string) ([]string,
 		}
 		return nil, nil
 	}
+	if isDeviceCodeOnlyRequest(grantTypes) {
+		if len(responseTypes) != 0 {
+			return nil, &DCRError{
+				Error:            DCRErrorInvalidClientMetadata,
+				ErrorDescription: "device_code registrations cannot use response_types",
+			}
+		}
+		return nil, nil
+	}
 	if len(responseTypes) == 0 {
-		responseTypes = defaultResponseTypes
+		return slices.Clone(defaultResponseTypes), nil
 	}
 	// Require "code" explicitly - purely defense-in-depth since the allowlist
 	// currently only contains "code", but provides a clearer error message.
@@ -596,25 +710,9 @@ func UnionScopes(requested, baseline []string) []string {
 	return out
 }
 
-// ValidatePublicGrantTypes validates the grant_types for a public OAuth client,
-// applying the same rules as DCR: authorization_code must be present, and all
-// declared values must be in the allowed set. Returns the validated slice (with
-// defaults applied when nil/empty) or a *DCRError on violation.
-func ValidatePublicGrantTypes(grantTypes []string) ([]string, *DCRError) {
-	return validateGrantTypes(grantTypes, oauthproto.TokenEndpointAuthMethodNone)
-}
-
-// ValidatePublicResponseTypes validates the response_types for a public OAuth
-// client, applying the same rules as DCR: code must be present and all declared
-// values must be in the allowed set. Returns the validated slice (with defaults
-// applied when nil/empty) or a *DCRError on violation.
-func ValidatePublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
-	return validateResponseTypes(responseTypes, oauthproto.TokenEndpointAuthMethodNone)
-}
-
 // FilterPublicGrantTypes returns the subset of grantTypes this server supports
 // for public clients, dropping unsupported entries instead of rejecting the
-// whole set the way ValidatePublicGrantTypes does.
+// whole set the way DCR validation (ValidateDCRRequest) does.
 //
 // This is the right semantics for CIMD: a Client ID Metadata Document
 // describes the client's capabilities across every authorization server it
@@ -622,7 +720,7 @@ func ValidatePublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 // example, declares the device_code grant alongside authorization_code, and
 // rejecting the document over a grant type this flow never uses breaks the
 // client entirely. A DCR request, by contrast, is addressed to this server
-// specifically, so ValidatePublicGrantTypes' rejection remains the correct
+// specifically, so ValidateDCRRequest's rejection remains the correct
 // feedback on that path.
 //
 // The surviving set must still include "authorization_code": a client whose
@@ -636,13 +734,13 @@ func FilterPublicGrantTypes(grantTypes []string) ([]string, *DCRError) {
 	if len(grantTypes) == 0 {
 		return slices.Clone(defaultGrantTypes), nil
 	}
-	filtered := make([]string, 0, len(grantTypes))
-	for _, gt := range grantTypes {
+	filtered := make([]string, 0, len(allowedGrantTypes))
+	for _, gt := range dedupe(grantTypes) {
 		if allowedGrantTypes[gt] {
 			filtered = append(filtered, gt)
 		}
 	}
-	if !slices.Contains(filtered, "authorization_code") {
+	if !slices.Contains(filtered, oauthproto.GrantTypeAuthorizationCode) {
 		return nil, &DCRError{
 			Error:            DCRErrorInvalidClientMetadata,
 			ErrorDescription: "grant_types must include 'authorization_code'",
@@ -663,8 +761,8 @@ func FilterPublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 	if len(responseTypes) == 0 {
 		return slices.Clone(defaultResponseTypes), nil
 	}
-	filtered := make([]string, 0, len(responseTypes))
-	for _, rt := range responseTypes {
+	filtered := make([]string, 0, len(allowedResponseTypes))
+	for _, rt := range dedupe(responseTypes) {
 		if allowedResponseTypes[rt] {
 			filtered = append(filtered, rt)
 		}
@@ -676,4 +774,24 @@ func FilterPublicResponseTypes(responseTypes []string) ([]string, *DCRError) {
 		}
 	}
 	return filtered, nil
+}
+
+// dedupe returns a new slice holding the first occurrence of each value in
+// values, in order. RFC 7591 grant_types and response_types are sets, and
+// RFC 7591 §2 lets the server replace requested metadata with the values it
+// accepts, so a repeated value is dropped rather than rejected. Returns nil
+// for empty input.
+func dedupe(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	var out []string
+	for _, v := range values {
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			out = append(out, v)
+		}
+	}
+	return out
 }

@@ -78,7 +78,13 @@ func TestPeerProbeMiddleware(t *testing.T) {
 			assert.Equal(t, tc.wantMarked, marked)
 			assert.False(t, healthMarked, "the probe header must never set the health-check marker")
 			if !tc.wantNext {
-				assert.Equal(t, http.StatusForbidden, rec.Code)
+				want := http.StatusForbidden
+				if tc.body == `not json` {
+					// Since v0.51.4 ParsingMiddleware rejects an unparsable body
+					// with 400 before the probe check runs.
+					want = http.StatusBadRequest
+				}
+				assert.Equal(t, want, rec.Code)
 			}
 		})
 	}

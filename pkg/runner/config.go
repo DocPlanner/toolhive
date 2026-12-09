@@ -18,6 +18,7 @@ import (
 	"github.com/stacklok/toolhive/pkg/auth/awssts"
 	"github.com/stacklok/toolhive/pkg/auth/remote"
 	authsecrets "github.com/stacklok/toolhive/pkg/auth/secrets"
+	"github.com/stacklok/toolhive/pkg/auth/tokenexchange"
 	"github.com/stacklok/toolhive/pkg/auth/upstreamswap"
 	"github.com/stacklok/toolhive/pkg/authserver"
 	"github.com/stacklok/toolhive/pkg/authz"
@@ -27,8 +28,9 @@ import (
 	"github.com/stacklok/toolhive/pkg/environment"
 	"github.com/stacklok/toolhive/pkg/ignore"
 	"github.com/stacklok/toolhive/pkg/labels"
+	"github.com/stacklok/toolhive/pkg/mcp/instructions"
 	"github.com/stacklok/toolhive/pkg/networking"
-	"github.com/stacklok/toolhive/pkg/oauthproto/tokenexchange"
+	"github.com/stacklok/toolhive/pkg/redisconfig"
 	"github.com/stacklok/toolhive/pkg/secrets"
 	"github.com/stacklok/toolhive/pkg/state"
 	"github.com/stacklok/toolhive/pkg/telemetry"
@@ -197,12 +199,19 @@ type RunConfig struct {
 	IsolateNetwork bool `json:"isolate_network,omitempty" yaml:"isolate_network,omitempty"`
 
 	// AllowDockerGateway permits outbound connections to Docker gateway addresses
-	// (host.docker.internal, gateway.docker.internal, 172.17.0.1). These are
+	// (all daemon bridge gateways, host.docker.internal, and gateway.docker.internal). These are
 	// blocked by default in the egress proxy even when InsecureAllowAll is set.
 	// Only applicable to Docker deployments with network isolation enabled.
+	// Gateways are snapshotted at deployment; redeploy to include bridges created later.
 	// Gateway access is port-independent: it ignores the permission profile's
 	// allowed ports, so once enabled the gateway is reachable on any port.
 	AllowDockerGateway bool `json:"allow_docker_gateway,omitempty" yaml:"allow_docker_gateway,omitempty"`
+
+	// ReadOnlyRootfs mounts the MCP server container's root filesystem as read-only.
+	// /tmp, /var/tmp and /run get a small noexec tmpfs unless a volume targets them.
+	// Opt-in: servers that write anywhere else outside their mounted volumes will fail.
+	// Only applicable to Docker/Podman deployments.
+	ReadOnlyRootfs bool `json:"read_only_rootfs,omitempty" yaml:"read_only_rootfs,omitempty"`
 
 	// TrustProxyHeaders indicates whether to trust X-Forwarded-* headers from reverse proxies
 	TrustProxyHeaders bool `json:"trust_proxy_headers,omitempty" yaml:"trust_proxy_headers,omitempty"`
@@ -263,6 +272,10 @@ type RunConfig struct {
 	// DEPRECATED: Middleware configuration.
 	// ToolsOverride is a map from an actual tool to its overridden name and/or description
 	ToolsOverride map[string]ToolOverride `json:"tools_override,omitempty" yaml:"tools_override,omitempty"`
+
+	// Instructions sets the instructions clients receive in the server's
+	// initialize and server/discover results.
+	Instructions *instructions.Config `json:"instructions,omitempty" yaml:"instructions,omitempty"`
 
 	// IgnoreConfig contains configuration for ignore processing
 	IgnoreConfig *ignore.Config `json:"ignore_config,omitempty" yaml:"ignore_config,omitempty"`
@@ -350,6 +363,10 @@ type SessionRedisConfig struct {
 
 	// KeyPrefix is an optional prefix applied to all Redis keys used by ToolHive.
 	KeyPrefix string `json:"key_prefix,omitempty" yaml:"key_prefix,omitempty"`
+
+	// TLS enables TLS for session storage and rate limiting. An empty
+	// configuration verifies the Redis server using system roots.
+	TLS *redisconfig.TLSConfig `json:"tls,omitempty" yaml:"tls,omitempty"`
 }
 
 // NormalizeProxyMode sets ProxyMode to the effective value based on the
@@ -685,34 +702,30 @@ func (c *RunConfig) WithSecrets(
 		}
 	}
 
-	// Process RemoteAuthConfig.ClientSecret if it's in CLI format — system-managed secret
+	if c.RemoteAuthConfig != nil {
+		c.RemoteAuthConfig.ClearResolvedSecrets()
+	}
+
+	// Resolve RemoteAuthConfig.ClientSecret while retaining its persistable reference.
 	if c.RemoteAuthConfig != nil && c.RemoteAuthConfig.ClientSecret != "" {
-		// Check if it's in CLI format (contains ",target=")
 		if secretParam, err := secrets.ParseSecretParameter(c.RemoteAuthConfig.ClientSecret); err == nil {
-			// It's in CLI format, resolve the actual secret value
 			actualSecret, err := systemProvider.GetSecret(ctx, secretParam.Name)
 			if err != nil {
 				return c, fmt.Errorf("failed to resolve OAuth client secret '%s': %w", secretParam.Name, err)
 			}
-			// Replace the CLI format string with the actual secret value
-			c.RemoteAuthConfig.ClientSecret = actualSecret
+			c.RemoteAuthConfig.SetResolvedClientSecret(actualSecret)
 		}
-		// If it's not in CLI format (plain text), leave it as is
 	}
 
-	// Process RemoteAuthConfig.BearerToken if it's in CLI format — system-managed secret
+	// Resolve RemoteAuthConfig.BearerToken while retaining its persistable reference.
 	if c.RemoteAuthConfig != nil && c.RemoteAuthConfig.BearerToken != "" {
-		// Check if it's in CLI format (contains ",target=")
 		if secretParam, err := secrets.ParseSecretParameter(c.RemoteAuthConfig.BearerToken); err == nil {
-			// It's in CLI format, resolve the actual token value
 			actualToken, err := systemProvider.GetSecret(ctx, secretParam.Name)
 			if err != nil {
 				return c, fmt.Errorf("failed to resolve bearer token '%s': %w", secretParam.Name, err)
 			}
-			// Replace the CLI format string with the actual token value
-			c.RemoteAuthConfig.BearerToken = actualToken
+			c.RemoteAuthConfig.SetResolvedBearerToken(actualToken)
 		}
-		// If it's not in CLI format (plain text), leave it as is
 	}
 
 	// Process HeaderForward.AddHeadersFromSecret — user-managed secrets

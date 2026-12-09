@@ -41,6 +41,9 @@ type stubAuthorizer struct {
 	lastCtx       context.Context
 	calls         int
 	authorize     func(authorizers.MCPFeature, authorizers.MCPOperation, string) (bool, error)
+	// recordArguments, when set, receives the arguments map passed to the
+	// authorizer, so tests can assert on what policy would actually see.
+	recordArguments func(map[string]interface{})
 }
 
 func (s *stubAuthorizer) AuthorizeWithJWTClaims(
@@ -48,7 +51,7 @@ func (s *stubAuthorizer) AuthorizeWithJWTClaims(
 	feature authorizers.MCPFeature,
 	operation authorizers.MCPOperation,
 	resourceID string,
-	_ map[string]interface{},
+	arguments map[string]interface{},
 ) (bool, error) {
 	s.lastID = resourceID
 	s.lastFeature = feature
@@ -56,7 +59,14 @@ func (s *stubAuthorizer) AuthorizeWithJWTClaims(
 	s.lastCtx = ctx
 	s.calls++
 	if s.authorize != nil {
-		return s.authorize(feature, operation, resourceID)
+		allowed, err := s.authorize(feature, operation, resourceID)
+		if s.recordArguments != nil {
+			s.recordArguments(arguments)
+		}
+		return allowed, err
+	}
+	if s.recordArguments != nil {
+		s.recordArguments(arguments)
 	}
 	return s.allowed, s.err
 }
@@ -69,7 +79,7 @@ func TestMiddleware(t *testing.T) {
 		Policies: []string{
 			`permit(principal, action == Action::"call_tool", resource == Tool::"weather");`,
 			`permit(principal, action == Action::"get_prompt", resource == Prompt::"greeting");`,
-			`permit(principal, action == Action::"read_resource", resource == Resource::"data");`,
+			`permit(principal, action == Action::"read_resource", resource == Resource::"harness://static/data");`,
 		},
 		EntitiesJSON: `[]`,
 	}, "")
@@ -148,7 +158,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Authorized resource read",
 			method: "resources/read",
 			params: map[string]interface{}{
-				"uri": "data",
+				"uri": "harness://static/data",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -161,7 +171,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Unauthorized resource read",
 			method: "resources/read",
 			params: map[string]interface{}{
-				"uri": "secret",
+				"uri": "harness://static/secret",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -241,7 +251,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Resources subscribe requires authorization",
 			method: "resources/subscribe",
 			params: map[string]interface{}{
-				"uri": "data",
+				"uri": "harness://static/data",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -254,7 +264,7 @@ func TestMiddleware(t *testing.T) {
 			name:   "Resources unsubscribe requires authorization",
 			method: "resources/unsubscribe",
 			params: map[string]interface{}{
-				"uri": "secret",
+				"uri": "harness://static/secret",
 			},
 			claims: jwt.MapClaims{
 				"sub":  "user123",
@@ -298,11 +308,17 @@ func TestMiddleware(t *testing.T) {
 			expectStatus:     http.StatusOK,
 			expectAuthorized: true,
 		},
+		// completion/complete and subscriptions/listen are classified by
+		// derivedAuthorizers, not the static map. These cases run them against the
+		// real Cedar authorizer above to pin that the derived checks land on the
+		// same get_prompt/read_resource actions the direct methods use; the
+		// exhaustive shape coverage lives in derived_authz_test.go.
 		{
-			name:   "Completion complete is always allowed",
+			name:   "Completion for a permitted prompt is authorized",
 			method: "completion/complete",
 			params: map[string]interface{}{
 				"ref": map[string]interface{}{
+					"type": "ref/prompt",
 					"name": "greeting",
 				},
 				"argument": map[string]interface{}{
@@ -316,6 +332,56 @@ func TestMiddleware(t *testing.T) {
 			},
 			expectStatus:     http.StatusOK,
 			expectAuthorized: true,
+		},
+		{
+			name:   "Completion for a permitted resource ref is authorized",
+			method: "completion/complete",
+			params: map[string]interface{}{
+				"ref": map[string]interface{}{
+					"type": "ref/resource",
+					"uri":  "harness://static/data",
+				},
+				"argument": map[string]interface{}{
+					"name":  "name",
+					"value": "a",
+				},
+			},
+			claims: jwt.MapClaims{
+				"sub":  "user123",
+				"name": "John Doe",
+			},
+			expectStatus:     http.StatusOK,
+			expectAuthorized: true,
+		},
+		{
+			name:   "Subscriptions listen to a permitted resource is authorized",
+			method: "subscriptions/listen",
+			params: map[string]interface{}{
+				"notifications": map[string]interface{}{
+					"resourceSubscriptions": []interface{}{"harness://static/data"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"sub":  "user123",
+				"name": "John Doe",
+			},
+			expectStatus:     http.StatusOK,
+			expectAuthorized: true,
+		},
+		{
+			name:   "Subscriptions listen to a denied resource is rejected",
+			method: "subscriptions/listen",
+			params: map[string]interface{}{
+				"notifications": map[string]interface{}{
+					"resourceSubscriptions": []interface{}{"harness://static/data", "harness://static/secret"},
+				},
+			},
+			claims: jwt.MapClaims{
+				"sub":  "user123",
+				"name": "John Doe",
+			},
+			expectStatus:     http.StatusForbidden,
+			expectAuthorized: false,
 		},
 		{
 			name:   "Notifications are always allowed",
@@ -353,7 +419,9 @@ func TestMiddleware(t *testing.T) {
 			expectAuthorized: true,
 		},
 		{
-			name:   "Subscriptions listen is always allowed",
+			// Not "always allowed": empty params means no notifications member, so
+			// the request names no resource and there is nothing to authorize.
+			name:   "Subscriptions listen naming no resource has nothing to authorize",
 			method: "subscriptions/listen",
 			params: map[string]interface{}{},
 			claims: jwt.MapClaims{
@@ -467,24 +535,18 @@ func TestMiddleware(t *testing.T) {
 	}
 }
 
-// TestSubscriptionsListenIsAllowlistedPendingDelivery guards a deliberate, temporary
-// exception: subscriptions/listen is always-allowed only because notification delivery
-// for it is not yet implemented, so it exposes no data. When delivery lands, this entry
-// must become a real Feature/Operation with per-resource authorization of
-// resourceSubscriptions URIs (see TODO(#5755) in MCPMethodToFeatureOperation) — this test
-// should fail at that point as a reminder to update it deliberately.
-func TestSubscriptionsListenIsAllowlistedPendingDelivery(t *testing.T) {
-	t.Parallel()
-	require.Equal(t, featureOperation{}, MCPMethodToFeatureOperation["subscriptions/listen"])
-}
-
 // TestServerDiscoverIsAllowlisted guards the now-safe allow-listing of server/discover:
 // its Modern envelope is post-admission capability flags (booleans), never per-resource
 // descriptors, so unlike tools/list or prompts/list there is nothing here for
 // ResponseFilteringWriter to filter -- always-allowed is correct, not a bypass.
 func TestServerDiscoverIsAllowlisted(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, featureOperation{}, MCPMethodToFeatureOperation["server/discover"])
+	// Assert presence separately: a bare map index returns the zero value for an
+	// absent key, so comparing to featureOperation{} alone would also pass if the
+	// entry were deleted.
+	featureOp, ok := MCPMethodToFeatureOperation["server/discover"]
+	require.True(t, ok, "server/discover must be classified in the method map")
+	require.Equal(t, featureOperation{}, featureOp)
 }
 
 // TestMiddlewareWithGETRequest tests that the middleware doesn't panic with GET requests.
@@ -524,12 +586,10 @@ func TestMiddlewareWithGETRequest(t *testing.T) {
 	assert.Equal(t, http.StatusOK, rr.Code, "Response status code should be OK")
 }
 
-func TestMiddlewareRejectsNonJSONPost(t *testing.T) {
+func TestMiddlewareNonJSONPostStillRequiresIdentity(t *testing.T) {
 	t.Parallel()
-	// Even a permissive policy must not see this request: a non-JSON POST is
-	// never parsed as MCP, so message-level authorization cannot run, while the
-	// proxy would still forward the body verbatim to a backend that parses
-	// JSON-RPC without checking Content-Type.
+	// Non-JSON POSTs are parsed and reach normal authorization. Even a
+	// permissive policy cannot authorize a request without an identity.
 	authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
 		Policies: []string{
 			`permit(principal, action, resource);`,
@@ -554,13 +614,12 @@ func TestMiddlewareRejectsNonJSONPost(t *testing.T) {
 	rr := httptest.NewRecorder()
 	middleware.ServeHTTP(rr, req)
 
-	assert.False(t, handlerCalled, "handler must not be reached by a non-JSON POST carrying JSON-RPC")
-	assert.Equal(t, http.StatusBadRequest, rr.Code, "non-JSON POST should be rejected")
+	assert.False(t, handlerCalled, "handler must not be reached without an identity")
+	assert.Equal(t, http.StatusForbidden, rr.Code)
 }
 
-// TestMiddlewareNonJSONPostVariants pins the content-type handling around the
-// explicit non-JSON refusal: which declarations still authorize and reach the
-// handler, and which get the 400.
+// TestMiddlewareNonJSONPostVariants verifies that authorization is independent
+// of the declared media type.
 func TestMiddlewareNonJSONPostVariants(t *testing.T) {
 	t.Parallel()
 
@@ -575,8 +634,8 @@ func TestMiddlewareNonJSONPostVariants(t *testing.T) {
 	}{
 		{"charset variant still authorizes", "/mcp", "application/json; charset=utf-8", http.StatusOK, true},
 		{"uppercase media type still authorizes", "/mcp", "Application/JSON", http.StatusOK, true},
-		{"missing Content-Type is rejected", "/mcp", "", http.StatusBadRequest, false},
-		{"non-JSON POST to SSE path is rejected", "/sse", "text/plain", http.StatusBadRequest, false},
+		{"missing Content-Type still authorizes", "/mcp", "", http.StatusOK, true},
+		{"non-JSON POST to SSE path still authorizes", "/sse", "text/plain", http.StatusOK, true},
 	}
 
 	for _, tc := range cases {
@@ -642,6 +701,48 @@ func TestMiddlewareAllowsJSONRPCResponsesThrough(t *testing.T) {
 
 	assert.True(t, handlerCalled, "Client JSON-RPC responses should reach the streamable HTTP handler")
 	assert.Equal(t, http.StatusAccepted, rr.Code)
+}
+
+func TestMiddlewareNonJSONPostCedarDecisions(t *testing.T) {
+	t.Parallel()
+	for _, contentType := range []string{"text/plain", ""} {
+		for _, tc := range []struct {
+			name, payload string
+			status        int
+		}{
+			{"allowed", `"method":"tools/call","params":{"name":"weather","arguments":{"location":"London"}}`, http.StatusOK},
+			{"denied_tool", `"method":"tools/call","params":{"name":"secrets","arguments":{"location":"London"}}`, http.StatusForbidden},
+			{"denied_arguments", `"method":"tools/call","params":{"name":"weather","arguments":{"location":"Paris"}}`, http.StatusForbidden},
+			// Fork: client replies reach the transport (f22ee7fa6).
+			{"client_response", `"result":{}`, http.StatusOK},
+			{"client_error", `"error":{"code":-32603,"message":"client error"}`, http.StatusOK},
+		} {
+			t.Run(contentType+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
+					Policies:     []string{`permit(principal, action == Action::"call_tool", resource == Tool::"weather") when { context.arg_location == "London" };`},
+					EntitiesJSON: `[]`,
+				}, "")
+				require.NoError(t, err)
+				called := false
+				next := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					called = true
+					w.WriteHeader(http.StatusOK)
+				})
+				req := httptest.NewRequest(http.MethodPost, "/custom-rpc", strings.NewReader(`{"jsonrpc":"2.0","id":1,`+tc.payload+`}`))
+				if contentType != "" {
+					req.Header.Set("Content-Type", contentType)
+				}
+				req = req.WithContext(auth.WithIdentity(req.Context(), &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+					Subject: "test-user", Claims: jwt.MapClaims{"iss": "issuer", "sub": "test-user"},
+				}}))
+				rec := httptest.NewRecorder()
+				mcpparser.ParsingMiddleware(Middleware(authorizer, next, nil)).ServeHTTP(rec, req)
+				assert.Equal(t, tc.status, rec.Code, rec.Body.String())
+				assert.Equal(t, tc.status == http.StatusOK, called)
+			})
+		}
+	}
 }
 
 func TestFactoryCreateMiddleware(t *testing.T) {
@@ -1382,6 +1483,84 @@ func TestMiddlewareOptimizerMetaTools(t *testing.T) {
 	}
 }
 
+// TestMiddlewareOptimizerMetaToolHintsDoNotAuthorizeInnerTool verifies that the
+// hints advertised on the optimizer meta-tools never authorize a call_tool whose
+// inner tool_name collides with a meta-tool name. find_tool is advertised as
+// read-only; a backend tool that keeps the name find_tool must not inherit that
+// hint when a hint-based policy authorizes the inner call.
+func TestMiddlewareOptimizerMetaToolHintsDoNotAuthorizeInnerTool(t *testing.T) {
+	t.Parallel()
+
+	authorizer, err := cedar.NewCedarAuthorizer(cedar.ConfigOptions{
+		Policies: []string{
+			`permit(principal, action == Action::"call_tool", resource) when { resource.readOnlyHint == true };`,
+		},
+		EntitiesJSON: `[]`,
+	}, "")
+	require.NoError(t, err)
+
+	passThroughTools := map[string]struct{}{
+		"call_tool": {},
+		"find_tool": {},
+	}
+
+	identity := &auth.Identity{PrincipalInfo: auth.PrincipalInfo{
+		Subject: "test-user",
+		Claims:  jwt.MapClaims{"sub": "test-user"},
+	}}
+
+	const toolsListResult = `{"tools":[` +
+		`{"name":"find_tool","inputSchema":{"type":"object"},` +
+		`"annotations":{"readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false}},` +
+		`{"name":"call_tool","inputSchema":{"type":"object"}}]}`
+
+	var toolsCallServed bool
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		parsed := mcpparser.GetParsedMCPRequest(r.Context())
+		require.NotNil(t, parsed)
+		w.Header().Set("Content-Type", "application/json")
+		if parsed.Method == string(mcp.MethodToolsList) {
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":` + toolsListResult + `}`))
+			return
+		}
+		toolsCallServed = true
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":2,"result":{"content":[]}}`))
+	})
+	mw := mcpparser.ParsingMiddleware(Middleware(authorizer, handler, passThroughTools))
+
+	makeReq := func(t *testing.T, id int64, method string, params map[string]interface{}) *http.Request {
+		t.Helper()
+		paramsJSON, err := json.Marshal(params)
+		require.NoError(t, err)
+		call, err := jsonrpc2.NewCall(jsonrpc2.Int64ID(id), method, json.RawMessage(paramsJSON))
+		require.NoError(t, err)
+		body, err := jsonrpc2.EncodeMessage(call)
+		require.NoError(t, err)
+		req, err := http.NewRequest(http.MethodPost, "/messages", bytes.NewBuffer(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		return req.WithContext(auth.WithIdentity(req.Context(), identity))
+	}
+
+	// tools/list advertises the annotated meta-tools, which is what would seed
+	// the annotation cache with find_tool's read-only hint.
+	listRR := httptest.NewRecorder()
+	mw.ServeHTTP(listRR, makeReq(t, 1, string(mcp.MethodToolsList), map[string]interface{}{}))
+	require.Equal(t, http.StatusOK, listRR.Code)
+	require.Contains(t, listRR.Body.String(), `"find_tool"`)
+
+	callRR := httptest.NewRecorder()
+	mw.ServeHTTP(callRR, makeReq(t, 2, string(mcp.MethodToolsCall), map[string]interface{}{
+		"name": "call_tool",
+		"arguments": map[string]interface{}{
+			"tool_name":  "find_tool",
+			"parameters": map[string]interface{}{},
+		},
+	}))
+	assert.Equal(t, http.StatusForbidden, callRR.Code)
+	assert.False(t, toolsCallServed, "the inner tool must not run on the meta-tool's hints")
+}
+
 // TestMiddlewareOptimizerCallToolJSONRoundTrip verifies that the middleware correctly
 // extracts tool_name from call_tool arguments that have been serialized via
 // optimizer.CallToolInput. This catches argument key mismatches between the struct's
@@ -1547,7 +1726,7 @@ func TestHandleUnauthorizedScrubsAuthorizerError(t *testing.T) {
 	})
 	middleware := mcpparser.ParsingMiddleware(Middleware(stub, handler, nil))
 
-	reqBody := `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"data"}}`
+	reqBody := `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"harness://static/data"}}`
 	req, err := http.NewRequest(http.MethodPost, "/messages", bytes.NewBufferString(reqBody))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
@@ -1562,6 +1741,7 @@ func TestHandleUnauthorizedScrubsAuthorizerError(t *testing.T) {
 	middleware.ServeHTTP(rr, req)
 
 	require.Equal(t, http.StatusForbidden, rr.Code)
+	require.Equal(t, 1, stub.calls, "the request must reach the authorizer, not be refused earlier")
 	assert.JSONEq(t, `{"jsonrpc":"2.0","id":1,"error":{"code":403,"message":"Unauthorized"}}`, rr.Body.String())
 	assert.NotContains(t, rr.Body.String(), "secret-backend-url",
 		"authorizer error text must not leak to the client")

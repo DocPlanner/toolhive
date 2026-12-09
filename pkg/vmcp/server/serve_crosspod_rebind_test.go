@@ -299,7 +299,7 @@ func TestCrossPodSessionRebind(t *testing.T) {
 				if tc.caller == "alice" {
 					assert.Equal(t, http.StatusOK, status, "the owner's GET on pod B must open the stream")
 				} else {
-					assert.Equal(t, http.StatusForbidden, status, "a different identity's GET on pod B must be refused")
+					assert.Equal(t, http.StatusNotFound, status, "a different identity's GET on pod B must be refused")
 				}
 				// A GET for an existing session must not run phase-2 creation again.
 				assert.Equal(t, int32(0), podB.factory.makes.Load(),
@@ -318,7 +318,7 @@ func TestCrossPodSessionRebind(t *testing.T) {
 					// And eve must not be able to use alice's session.
 					body = callEcho(t, podB, "eve", sessionID)
 					t.Logf("eve tools/call on pod B after GET -> %s", body)
-					assert.Contains(t, body, "Unauthorized",
+					assert.Contains(t, body, "Session terminated",
 						"eve must not be able to call tools on alice's session after a GET")
 				}
 				return
@@ -333,7 +333,7 @@ func TestCrossPodSessionRebind(t *testing.T) {
 				assert.Contains(t, body, `"ok"`, "the owner must be able to call tools on pod B")
 				assert.Equal(t, aliceBinding, storedBinding(t, shared, sessionID))
 			} else {
-				assert.Contains(t, body, "Unauthorized", "a different identity must be rejected on pod B")
+				assert.Contains(t, body, "Session terminated", "a different identity must be rejected on pod B")
 			}
 		})
 	}
@@ -399,9 +399,9 @@ func TestListenStreamGuard(t *testing.T) {
 		shared, podA, _ := newPods(t)
 		sessionID := initSession(t, shared, podA, "bob")
 
-		assert.Equal(t, http.StatusForbidden, openSSE(t, podA, "eve", sessionID),
+		assert.Equal(t, http.StatusNotFound, openSSE(t, podA, "eve", sessionID),
 			"eve's GET on the pod that holds bob's session must be refused")
-		assert.Equal(t, http.StatusForbidden,
+		assert.Equal(t, http.StatusNotFound,
 			openSSE(t, podA, "eve", sessionID, health.ProbeHeader, health.ProbeHeaderValue),
 			"the probe header must not skip the listen-stream check")
 		assert.Equal(t, http.StatusOK, openSSE(t, podA, "bob", sessionID),
@@ -431,7 +431,7 @@ func TestListenStreamGuard(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("GET did not write response headers")
 		}
-		assert.Equal(t, http.StatusForbidden, w.status(), "eve's GET on pod B must be refused")
+		assert.Equal(t, http.StatusNotFound, w.status(), "eve's GET on pod B must be refused")
 
 		body := callEcho(t, podB, "alice", sessionID)
 		assert.Contains(t, body, `"ok"`, "alice must be able to use her session on pod B")

@@ -8,6 +8,7 @@ package kubernetes
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -17,10 +18,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cenkalti/backoff/v5"
+	"github.com/cenkalti/backoff/v7"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	apimwatch "k8s.io/apimachinery/pkg/watch"
@@ -142,21 +143,6 @@ func NewClientWithConfig(clientset kubernetes.Interface, config *rest.Config) *C
 	}
 }
 
-// NewClientWithConfigAndPlatformDetector creates a new container client with a provided config and platform detector
-// This is primarily used for testing with fake clients and mock platform detectors
-func NewClientWithConfigAndPlatformDetector(
-	clientset kubernetes.Interface,
-	config *rest.Config,
-	platformDetector PlatformDetector,
-) *Client {
-	return &Client{
-		runtimeType:      runtime.TypeKubernetes,
-		client:           clientset,
-		config:           config,
-		platformDetector: platformDetector,
-	}
-}
-
 // AttachToWorkload implements runtime.Runtime.
 // It establishes a kubectl attach connection to the MCP server pod.
 //
@@ -255,7 +241,8 @@ func (c *Client) AttachToWorkload(ctx context.Context, workloadName string) (io.
 			}),
 		)
 		if err != nil {
-			if statusErr, ok := err.(*errors.StatusError); ok {
+			var statusErr *apierrors.StatusError
+			if errors.As(err, &statusErr) {
 				slog.Error("kubernetes API error",
 					"status", statusErr.ErrStatus.Status,
 					"message", statusErr.ErrStatus.Message,
@@ -537,7 +524,7 @@ func (c *Client) applyStatefulSet(
 func (c *Client) getExistingStatefulSet(ctx context.Context, namespace, name string) (*appsv1.StatefulSet, error) {
 	existing, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to get existing statefulset: %w", err)
@@ -598,6 +585,10 @@ func buildStatefulSetSpec(
 // ensureBackendServices creates the headless and ClusterIP services needed by
 // HTTP-based transports (SSE, streamable-http). Both services are owned by the
 // StatefulSet so Kubernetes GC can clean them up automatically.
+//
+// blockOwnerDeletion is deliberately not set: under OwnerReferencesPermissionEnforcement
+// (enabled on OpenShift) it would require update on statefulsets/finalizers, and it only
+// matters for foreground cascading deletion, which toolhive never uses.
 func (c *Client) ensureBackendServices(
 	ctx context.Context,
 	containerName, namespace string,
@@ -611,12 +602,11 @@ func (c *Client) ensureBackendServices(
 	}
 
 	stsOwner := &metav1.OwnerReference{
-		APIVersion:         appsv1.SchemeGroupVersion.String(),
-		Kind:               "StatefulSet",
-		Name:               sts.Name,
-		UID:                sts.UID,
-		BlockOwnerDeletion: ptr.To(true),
-		Controller:         ptr.To(true),
+		APIVersion: appsv1.SchemeGroupVersion.String(),
+		Kind:       "StatefulSet",
+		Name:       sts.Name,
+		UID:        sts.UID,
+		Controller: ptr.To(true),
 	}
 
 	// Create a headless service for DNS discovery
@@ -640,7 +630,7 @@ func (c *Client) GetWorkloadInfo(ctx context.Context, workloadName string) (runt
 	// Get the statefulset
 	statefulset, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, workloadName, metav1.GetOptions{})
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return runtime.ContainerInfo{}, fmt.Errorf("%w: statefulset %s not found", runtime.ErrWorkloadNotFound, workloadName)
 		}
 		return runtime.ContainerInfo{}, fmt.Errorf("failed to get statefulset %s: %w", workloadName, err)
@@ -708,7 +698,7 @@ func (c *Client) IsWorkloadRunning(ctx context.Context, workloadName string) (bo
 	// Get the statefulset
 	statefulset, err := c.client.AppsV1().StatefulSets(namespace).Get(ctx, workloadName, metav1.GetOptions{})
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			return false, fmt.Errorf("%w: statefulset %s not found", runtime.ErrWorkloadNotFound, workloadName)
 		}
 		return false, fmt.Errorf("failed to get statefulset %s: %w", workloadName, err)
@@ -795,7 +785,7 @@ func (c *Client) RemoveWorkload(ctx context.Context, workloadName string) error 
 	deleteOptions := metav1.DeleteOptions{}
 	err := c.client.AppsV1().StatefulSets(namespace).Delete(ctx, workloadName, deleteOptions)
 	if err != nil {
-		if errors.IsNotFound(err) {
+		if apierrors.IsNotFound(err) {
 			// If the statefulset doesn't exist, that's fine
 			slog.Info("statefulset not found, nothing to remove", "name", workloadName)
 			return nil
@@ -963,7 +953,7 @@ func recoverStalledStatefulSetRollout(
 	}
 
 	if err := clientset.CoreV1().Pods(namespace).Delete(ctx, podToDelete.Name, metav1.DeleteOptions{}); err != nil &&
-		!errors.IsNotFound(err) {
+		!apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("failed to delete stale pod %s: %w", podToDelete.Name, err)
 	}
 
@@ -1150,18 +1140,18 @@ func configureContainerPorts(
 	return containerConfig, nil
 }
 
-// validatePortNumber checks if a port number is within the valid range
-func validatePortNumber(portNum int) error {
+// portToInt32 validates that a port number is within the valid range and
+// converts it to int32. The bounds check and conversion live in the same
+// function so the conversion is provably safe.
+func portToInt32(portNum int) (int32, error) {
 	if portNum < 0 || portNum > 65535 {
-		return fmt.Errorf("port number %d is out of valid range (0-65535)", portNum)
+		return 0, fmt.Errorf("port number %d is out of valid range (0-65535)", portNum)
 	}
-	return nil
+	return int32(portNum), nil
 }
 
 // createServicePortConfig creates a service port configuration for a given port number
-func createServicePortConfig(portNum int) *corev1apply.ServicePortApplyConfiguration {
-	//nolint:gosec // G115: Safe int->int32 conversion, range is checked in validatePortNumber
-	portInt32 := int32(portNum)
+func createServicePortConfig(portInt32 int32) *corev1apply.ServicePortApplyConfiguration {
 	return corev1apply.ServicePort().
 		WithName(fmt.Sprintf("port-%d", portInt32)).
 		WithPort(portInt32).
@@ -1180,15 +1170,13 @@ func processExposedPorts(
 			return err
 		}
 
-		if err := validatePortNumber(portNum); err != nil {
+		portInt32, err := portToInt32(portNum)
+		if err != nil {
 			return err
 		}
-
-		//nolint:gosec // G115: Safe int->int32 conversion, range is checked in validatePortNumber
-		portInt32 := int32(portNum)
 		// Add port if not already in the map
 		if _, exists := portMap[portInt32]; !exists {
-			portMap[portInt32] = createServicePortConfig(portNum)
+			portMap[portInt32] = createServicePortConfig(portInt32)
 		}
 	}
 	return nil
@@ -1215,33 +1203,26 @@ func createServicePorts(options *runtime.DeployWorkloadOptions) ([]*corev1apply.
 			return nil, err
 		}
 
-		if err := validatePortNumber(portNum); err != nil {
+		portInt32, err := portToInt32(portNum)
+		if err != nil {
 			return nil, err
 		}
-
-		//nolint:gosec // G115: Safe int->int32 conversion, range is checked in validatePortNumber
-		portInt32 := int32(portNum)
 		servicePort := portMap[portInt32]
 		if servicePort == nil {
 			// Create new service port if not in map
-			servicePort = createServicePortConfig(portNum)
+			servicePort = createServicePortConfig(portInt32)
 		}
 
 		// If there are bindings with a host port, use the first one as node port
 		if len(bindings) > 0 && bindings[0].HostPort != "" {
-			hostPort, err := strconv.Atoi(bindings[0].HostPort)
+			hostPort, err := strconv.ParseInt(bindings[0].HostPort, 10, 32)
 			if err == nil && hostPort >= 30000 && hostPort <= 32767 {
 				// NodePort must be in range 30000-32767
-				// Safe to convert to int32 since we've verified the range (30000-32767)
-				// which is well within int32 range (-2,147,483,648 to 2,147,483,647)
-				//nolint:gosec // G109: Safe int->int32 conversion, range is checked above
-				nodePort := int32(hostPort)
-				servicePort = servicePort.WithNodePort(nodePort)
+				servicePort = servicePort.WithNodePort(int32(hostPort))
 			}
 		}
 
-		//nolint:gosec // G115: Safe int->int32 conversion, range is checked above
-		portMap[int32(portNum)] = servicePort
+		portMap[portInt32] = servicePort
 	}
 
 	// Convert map to slice
@@ -1333,7 +1314,6 @@ func (c *Client) applyService(
 			WithKind(owner.Kind).
 			WithName(owner.Name).
 			WithUID(owner.UID).
-			WithBlockOwnerDeletion(true).
 			WithController(true))
 	}
 

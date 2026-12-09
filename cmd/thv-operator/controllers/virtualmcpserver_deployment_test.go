@@ -524,14 +524,14 @@ func TestBuildOutgoingAuthEnvVars_DiscoveredWorkloadsDeterministicOrder(t *testi
 }
 
 func TestBuildRedisCredentialEnvVars_GlobalDefault(t *testing.T) {
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_ADDR", "global-redis:6379")
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_SECRET_NAME", "global-redis-secret")
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_SECRET_KEY", "redis-password")
+	t.Parallel()
 
 	vmcp := &mcpv1beta1.VirtualMCPServer{
 		Spec: mcpv1beta1.VirtualMCPServerSpec{},
 	}
-	r := &VirtualMCPServerReconciler{}
+	r := &VirtualMCPServerReconciler{DefaultRedisConfig: &ctrlutil.DefaultRedisConfig{
+		Addr: "global-redis:6379", SecretName: "global-redis-secret", SecretKey: "redis-password",
+	}}
 	got := r.buildRedisCredentialEnvVars(vmcp)
 
 	require.Len(t, got, 1)
@@ -541,8 +541,7 @@ func TestBuildRedisCredentialEnvVars_GlobalDefault(t *testing.T) {
 }
 
 func TestBuildRedisCredentialEnvVars_NonRedisProviderNotOverriddenByGlobal(t *testing.T) {
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_ADDR", "global-redis:6379")
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_SECRET_NAME", "global-secret")
+	t.Parallel()
 
 	vmcp := &mcpv1beta1.VirtualMCPServer{
 		Spec: mcpv1beta1.VirtualMCPServerSpec{
@@ -551,13 +550,15 @@ func TestBuildRedisCredentialEnvVars_NonRedisProviderNotOverriddenByGlobal(t *te
 			},
 		},
 	}
-	r := &VirtualMCPServerReconciler{}
+	r := &VirtualMCPServerReconciler{DefaultRedisConfig: &ctrlutil.DefaultRedisConfig{
+		Addr: "global-redis:6379", SecretName: "global-secret", SecretKey: "redis-password",
+	}}
 	got := r.buildRedisCredentialEnvVars(vmcp)
 	assert.Empty(t, got, "non-Redis provider should not receive global Redis password env var")
 }
 
 func TestBuildRedisCredentialEnvVars_NilWhenNoGlobal(t *testing.T) {
-	t.Setenv("TOOLHIVE_DEFAULT_REDIS_ADDR", "")
+	t.Parallel()
 
 	vmcp := &mcpv1beta1.VirtualMCPServer{Spec: mcpv1beta1.VirtualMCPServerSpec{}}
 	r := &VirtualMCPServerReconciler{}
@@ -609,21 +610,6 @@ func TestBuildSecurityContextsForVmcp(t *testing.T) {
 
 	assert.NotNil(t, podSecCtx)
 	assert.NotNil(t, containerSecCtx)
-}
-
-// TestBuildContainerPortsForVmcp tests container port generation
-func TestBuildContainerPortsForVmcp(t *testing.T) {
-	t.Parallel()
-
-	vmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default")
-
-	r := &VirtualMCPServerReconciler{}
-	ports := r.buildContainerPortsForVmcp(vmcp)
-
-	require.Len(t, ports, 1)
-	assert.Equal(t, vmcpDefaultPort, ports[0].ContainerPort)
-	assert.Equal(t, "http", ports[0].Name)
-	assert.Equal(t, corev1.ProtocolTCP, ports[0].Protocol)
 }
 
 // TestServiceForVirtualMCPServer tests Service creation
@@ -1524,6 +1510,33 @@ func TestPodVolumesHash(t *testing.T) {
 			assert.NotEqual(t, baseHash, got, "changing a volume or mount field must change the hash")
 		})
 	}
+}
+
+// Only a Secret name or key differs between the cases, so the mounted paths are
+// identical; the volumes hash is what makes the Deployment roll.
+func TestBuildPodVolumesForVmcpTLSListenerHash(t *testing.T) {
+	t.Parallel()
+
+	hashFor := func(certSecret, certKey string) string {
+		vmcp := v1beta1test.NewVirtualMCPServer("test-vmcp", "default",
+			v1beta1test.WithVMCPGroupRef("test-group"),
+			v1beta1test.WithVMCPAuthServerConfig(&mcpv1beta1.EmbeddedAuthServerConfig{
+				TLSListener: &mcpv1beta1.TLSListenerConfig{
+					CertificateSecretRef: &mcpv1beta1.SecretKeyRef{Name: certSecret, Key: certKey},
+					PrivateKeySecretRef:  &mcpv1beta1.SecretKeyRef{Name: "listener-key", Key: "private-key"},
+				},
+			}),
+		)
+		r := &VirtualMCPServerReconciler{Scheme: testutil.NewScheme(t)}
+		_, _, hash, err := r.buildPodVolumesForVmcp(t.Context(), vmcp, nil, nil)
+		require.NoError(t, err)
+		return hash
+	}
+
+	base := hashFor("listener-cert", "certificate")
+	assert.Equal(t, base, hashFor("listener-cert", "certificate"), "unchanged references keep the hash")
+	assert.NotEqual(t, base, hashFor("other-cert", "certificate"), "renamed Secret must change the hash")
+	assert.NotEqual(t, base, hashFor("listener-cert", "tls.crt"), "changed key must change the hash")
 }
 
 // TestImagePullSecretsHash verifies the hash helper normalizes order, treats an

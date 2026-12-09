@@ -85,9 +85,10 @@ func TestRealClientConfigs_ConfigureAndRevert(t *testing.T) {
 			// ~/.claude/settings.json
 			clientType: ClaudeCode,
 			wantPointers: map[string]string{
-				"/apiKeyHelper":                          `thv llm token`,
-				"/env/ANTHROPIC_BASE_URL":                "https://gw.example.com",
-				"/env/CLAUDE_CODE_API_KEY_HELPER_TTL_MS": "300000",
+				"/apiKeyHelper":                                   `thv llm token`,
+				"/env/ANTHROPIC_BASE_URL":                         "https://gw.example.com",
+				"/env/CLAUDE_CODE_API_KEY_HELPER_TTL_MS":          "300000",
+				"/env/CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1",
 			},
 		},
 		{
@@ -141,7 +142,7 @@ func TestRealClientConfigs_ConfigureAndRevert(t *testing.T) {
 			}
 
 			// Revert and verify every pointer is gone.
-			require.NoError(t, cm.RevertLLMGateway(tc.clientType, path))
+			require.NoError(t, cm.RevertLLMGateway(tc.clientType, path, true))
 
 			data, err = os.ReadFile(path)
 			require.NoError(t, err)
@@ -269,7 +270,7 @@ func TestRevertLLMGateway_VSCodeMigratesLegacyConfigPath(t *testing.T) {
 		"github.copilot.advanced.apiKey": "thv-proxy"
 	}`), 0o600))
 
-	require.NoError(t, cm.RevertLLMGateway(VSCode, legacyPath))
+	require.NoError(t, cm.RevertLLMGateway(VSCode, legacyPath, true))
 	data, err := os.ReadFile(legacyPath)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), `"editor.fontSize"`)
@@ -323,7 +324,7 @@ func TestRevertLLMGateway_VSCodePreservesUnrelatedGroups(t *testing.T) {
 	]`)
 	require.NoError(t, os.WriteFile(path, data, 0o600))
 
-	require.NoError(t, cm.RevertLLMGateway(VSCodeInsider, path))
+	require.NoError(t, cm.RevertLLMGateway(VSCodeInsider, path, true))
 	result, err := os.ReadFile(path)
 	require.NoError(t, err)
 	var groups []vsCodeProviderGroup
@@ -347,6 +348,7 @@ func TestConfigureLLMGateway_ClaudeCodeBedrock(t *testing.T) {
 		"/env/ANTHROPIC_DEFAULT_HAIKU_MODEL":          "us.anthropic.claude-haiku-x",
 		"/env/ANTHROPIC_DEFAULT_OPUS_MODEL":           "us.anthropic.claude-opus-x[1m]",
 		"/env/ANTHROPIC_DEFAULT_SONNET_MODEL":         "us.anthropic.claude-sonnet-x[1m]",
+		"/env/ANTHROPIC_DEFAULT_FABLE_MODEL":          "us.anthropic.claude-fable-x",
 	}
 
 	t.Run("BedrockCompat writes keys", func(t *testing.T) {
@@ -362,6 +364,7 @@ func TestConfigureLLMGateway_ClaudeCodeBedrock(t *testing.T) {
 			BedrockHaikuModel:  "us.anthropic.claude-haiku-x",
 			BedrockOpusModel:   "us.anthropic.claude-opus-x[1m]",
 			BedrockSonnetModel: "us.anthropic.claude-sonnet-x[1m]",
+			BedrockFableModel:  "us.anthropic.claude-fable-x",
 		})
 		require.NoError(t, err)
 
@@ -393,6 +396,264 @@ func TestConfigureLLMGateway_ClaudeCodeBedrock(t *testing.T) {
 			assert.False(t, ok, "pointer %q should be absent without BedrockCompat", ptr)
 		}
 	})
+}
+
+// TestClaudeCodeBedrockKeys_SetupAndRevert covers the ownership rule for
+// Claude Code's Bedrock env keys: a setup without Bedrock and revert remove
+// them only when the previous setup wrote them, and otherwise leave the user's
+// own values alone. Non-Bedrock keys are reverted either way.
+func TestClaudeCodeBedrockKeys_SetupAndRevert(t *testing.T) {
+	t.Parallel()
+
+	userEnv := map[string]string{
+		"/env/CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+		"/env/ANTHROPIC_DEFAULT_OPUS_MODEL":           "claude-opus-own",
+	}
+
+	tests := []struct {
+		name string
+		// clear is both the setup's ClearBedrockKeys and revert's clearBedrockKeys.
+		clear       bool
+		wantPresent bool
+	}{
+		{name: "without a previous Bedrock setup the keys are left alone", wantPresent: true},
+		{name: "after a Bedrock setup the keys are removed", clear: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			cm := NewTestClientManager(home, nil, supportedClientIntegrations, nil)
+			settingsPath := filepath.Join(home, ".claude", "settings.json")
+			require.NoError(t, os.MkdirAll(filepath.Dir(settingsPath), 0o700))
+			require.NoError(t, os.WriteFile(settingsPath, []byte(`{"env": {
+				"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+				"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-own"
+			}}`), 0o600))
+
+			assertBedrockKeys := func(stage string) {
+				t.Helper()
+				data, err := os.ReadFile(settingsPath)
+				require.NoError(t, err)
+				for ptr, want := range userEnv {
+					got, ok := jsonPointerGet(data, ptr)
+					assert.Equal(t, tt.wantPresent, ok, "%s: presence of %q", stage, ptr)
+					if tt.wantPresent {
+						assert.Equal(t, want, got, "%s: value of %q", stage, ptr)
+					}
+				}
+			}
+
+			path, err := cm.ConfigureLLMGateway(ClaudeCode, llmgateway.ApplyConfig{
+				GatewayURL:         "https://gw.example.com",
+				TokenHelperCommand: `thv llm token`,
+				ClearBedrockKeys:   tt.clear,
+			})
+			require.NoError(t, err)
+			assertBedrockKeys("after setup")
+
+			// Put back what the user had, so revert is tested on its own.
+			if !tt.wantPresent {
+				require.NoError(t, os.WriteFile(settingsPath, []byte(`{"apiKeyHelper": "thv llm token", "env": {
+					"CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS": "1",
+					"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-own"
+				}}`), 0o600))
+			}
+			require.NoError(t, cm.RevertLLMGateway(ClaudeCode, path, tt.clear))
+			assertBedrockKeys("after revert")
+
+			data, err := os.ReadFile(settingsPath)
+			require.NoError(t, err)
+			_, ok := jsonPointerGet(data, "/apiKeyHelper")
+			assert.False(t, ok, "revert removes the non-Bedrock keys either way")
+		})
+	}
+}
+
+func TestConfigureLLMGateway_ClaudeCodePromptCache(t *testing.T) {
+	t.Parallel()
+
+	cachePointers := map[string]string{
+		"/promptCacheTtl":               "1h",
+		"/subagentPromptCacheTtl":       "1h",
+		"/env/ENABLE_PROMPT_CACHING_1H": "1",
+	}
+	baseCfg := llmgateway.ApplyConfig{
+		GatewayURL:         "https://gw.example.com",
+		TokenHelperCommand: `thv llm token`,
+	}
+
+	t.Run("default writes both request buckets and legacy fallback", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		cm := NewTestClientManager(home, nil, supportedClientIntegrations, nil)
+		require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o700))
+
+		path, err := cm.ConfigureLLMGateway(ClaudeCode, baseCfg)
+		require.NoError(t, err)
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		for ptr, want := range cachePointers {
+			got, ok := jsonPointerGet(data, ptr)
+			assert.True(t, ok, "pointer %q missing", ptr)
+			assert.Equal(t, want, got, "wrong value at %q", ptr)
+		}
+	})
+
+	t.Run("short opt-out removes keys and explicit false restores them", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		cm := NewTestClientManager(home, nil, supportedClientIntegrations, nil)
+		require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o700))
+
+		path, err := cm.ConfigureLLMGateway(ClaudeCode, baseCfg)
+		require.NoError(t, err)
+		shortCfg := baseCfg
+		shortCfg.ShortPromptCache = true
+		_, err = cm.ConfigureLLMGateway(ClaudeCode, shortCfg)
+		require.NoError(t, err)
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		for ptr := range cachePointers {
+			_, ok := jsonPointerGet(data, ptr)
+			assert.False(t, ok, "pointer %q should be absent with the short-cache opt-out", ptr)
+		}
+
+		_, err = cm.ConfigureLLMGateway(ClaudeCode, baseCfg)
+		require.NoError(t, err)
+		data, err = os.ReadFile(path)
+		require.NoError(t, err)
+		for ptr, want := range cachePointers {
+			got, ok := jsonPointerGet(data, ptr)
+			assert.True(t, ok, "pointer %q missing after restoring the default", ptr)
+			assert.Equal(t, want, got, "wrong value at %q", ptr)
+		}
+	})
+
+	t.Run("teardown removes all prompt cache keys", func(t *testing.T) {
+		t.Parallel()
+		home := t.TempDir()
+		cm := NewTestClientManager(home, nil, supportedClientIntegrations, nil)
+		require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o700))
+
+		path, err := cm.ConfigureLLMGateway(ClaudeCode, baseCfg)
+		require.NoError(t, err)
+		require.NoError(t, cm.RevertLLMGateway(ClaudeCode, path, true))
+
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		for ptr := range cachePointers {
+			_, ok := jsonPointerGet(data, ptr)
+			assert.False(t, ok, "pointer %q should be absent after teardown", ptr)
+		}
+	})
+}
+
+func TestPromptCacheConflict(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		files   map[string]string
+		env     map[string]string
+		want    string
+		wantErr string
+	}{
+		{name: "no override"},
+		{
+			name: "process global five-minute override",
+			env:  map[string]string{"FORCE_PROMPT_CACHING_5M": "1"},
+			want: "FORCE_PROMPT_CACHING_5M=1 in the process environment",
+		},
+		{
+			name: "process bucket five-minute override",
+			env:  map[string]string{"CLAUDE_CODE_PROMPT_CACHE_TTL": "5m"},
+			want: "CLAUDE_CODE_PROMPT_CACHE_TTL=5m in the process environment",
+		},
+		{
+			name:  "managed top-level override",
+			files: map[string]string{"managed-settings.json": `{"promptCacheTtl":"5m"}`},
+			want:  "promptCacheTtl=5m",
+		},
+		{
+			name: "managed drop-in environment override",
+			files: map[string]string{
+				"managed-settings.d/10-cache.json": `{"env":{"CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL":"5m"}}`,
+			},
+			want: "CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL=5m",
+		},
+		{
+			name: "later managed drop-in restores one hour",
+			files: map[string]string{
+				"managed-settings.json":                   `{"promptCacheTtl":"5m"}`,
+				"managed-settings.d/10-five-minutes.json": `{"promptCacheTtl":"5m"}`,
+				"managed-settings.d/20-one-hour.json":     `{"promptCacheTtl":"1h"}`,
+			},
+		},
+		{
+			name:  "process one-hour bucket overrides managed five minutes",
+			files: map[string]string{"managed-settings.json": `{"promptCacheTtl":"5m"}`},
+			env:   map[string]string{"CLAUDE_CODE_PROMPT_CACHE_TTL": "1h"},
+		},
+		{
+			name:    "malformed managed settings",
+			files:   map[string]string{"managed-settings.json": `{`},
+			wantErr: "parsing",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			managedDir := t.TempDir()
+			for relativePath, contents := range tt.files {
+				writePromptCacheSettings(t, filepath.Join(managedDir, filepath.FromSlash(relativePath)), contents)
+			}
+			lookupEnv := func(name string) (string, bool) {
+				value, ok := tt.env[name]
+				return value, ok
+			}
+
+			got, err := promptCacheConflict(managedDir, lookupEnv)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tt.want == "" {
+				assert.Empty(t, got)
+			} else {
+				assert.Contains(t, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestManagedPromptCacheSettingsPaths(t *testing.T) {
+	t.Parallel()
+
+	managedDir := t.TempDir()
+	writePromptCacheSettings(t, filepath.Join(managedDir, "managed-settings.d", "20-later.json"), `{}`)
+	writePromptCacheSettings(t, filepath.Join(managedDir, "managed-settings.d", "10-earlier.json"), `{}`)
+	writePromptCacheSettings(t, filepath.Join(managedDir, "managed-settings.d", ".hidden.json"), `{}`)
+	writePromptCacheSettings(t, filepath.Join(managedDir, "managed-settings.d", "README.txt"), `{}`)
+
+	paths, err := managedPromptCacheSettingsPaths(managedDir)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		filepath.Join(managedDir, "managed-settings.json"),
+		filepath.Join(managedDir, "managed-settings.d", "10-earlier.json"),
+		filepath.Join(managedDir, "managed-settings.d", "20-later.json"),
+	}, paths)
+}
+
+func writePromptCacheSettings(t *testing.T, path, settings string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	require.NoError(t, os.WriteFile(path, []byte(settings), 0o600))
 }
 
 // newLLMManager builds a ClientManager with a single direct-mode LLM entry
@@ -596,7 +857,7 @@ func TestRevertLLMGateway_RemovesKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(settingsPath,
 		[]byte(`{"apiKeyHelper":"thv llm token","permissions":{"allow":["read"]}}`), 0o600))
 
-	require.NoError(t, cm.RevertLLMGateway(ClaudeCode, settingsPath))
+	require.NoError(t, cm.RevertLLMGateway(ClaudeCode, settingsPath, true))
 
 	data, err := os.ReadFile(settingsPath)
 	require.NoError(t, err)
@@ -611,7 +872,7 @@ func TestRevertLLMGateway_MissingFile(t *testing.T) {
 
 	// File does not exist → no-op, no error
 	missing := filepath.Join(home, ".claude", "settings.json")
-	assert.NoError(t, cm.RevertLLMGateway(ClaudeCode, missing))
+	assert.NoError(t, cm.RevertLLMGateway(ClaudeCode, missing, true))
 }
 
 func TestRevertLLMGateway_MissingDir(t *testing.T) {
@@ -620,7 +881,7 @@ func TestRevertLLMGateway_MissingDir(t *testing.T) {
 
 	// Neither the dir nor the file exist → no-op, no error
 	missing := filepath.Join(home, ".no-such-dir", "settings.json")
-	assert.NoError(t, cm.RevertLLMGateway(ClaudeCode, missing))
+	assert.NoError(t, cm.RevertLLMGateway(ClaudeCode, missing, true))
 }
 
 func TestRevertLLMGateway_EmptyFile(t *testing.T) {
@@ -632,7 +893,7 @@ func TestRevertLLMGateway_EmptyFile(t *testing.T) {
 	settingsPath := filepath.Join(claudeDir, "settings.json")
 	require.NoError(t, os.WriteFile(settingsPath, []byte{}, 0o600))
 
-	assert.NoError(t, cm.RevertLLMGateway(ClaudeCode, settingsPath))
+	assert.NoError(t, cm.RevertLLMGateway(ClaudeCode, settingsPath, true))
 }
 
 func TestRevertLLMGateway_UnsupportedClient(t *testing.T) {
@@ -640,7 +901,7 @@ func TestRevertLLMGateway_UnsupportedClient(t *testing.T) {
 	home := t.TempDir()
 	cm := NewTestClientManager(home, nil, nil, nil)
 
-	err := cm.RevertLLMGateway(ClaudeCode, "/some/path")
+	err := cm.RevertLLMGateway(ClaudeCode, "/some/path", true)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "does not support LLM gateway")
 }

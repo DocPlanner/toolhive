@@ -7,6 +7,7 @@ package storage
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -22,7 +23,10 @@ import (
 // Lua script that touches keys it did not declare in KEYS. Upstream's
 // storeUpstreamTokensScript and casUpstreamTokensScript build the user-set keys
 // at run time (ARGV[4]..userID), so the fork writes upstream tokens with
-// WATCH/MULTI instead. These tests run the real code against a Dragonfly container.
+// WATCH/MULTI instead. The same holds for upstream's per-provider delete
+// (deleteUpstreamTokensForProviderScript, #7303), which builds the user-set key
+// as ARGV[1]..userID. These tests run the real code against a Dragonfly container,
+// and check that every Lua script the auth server still runs declares its keys.
 
 const testDragonflyImage = "ghcr.io/dragonflydb/dragonfly:v1.38.1"
 
@@ -154,5 +158,78 @@ func TestIntegration_DragonflyUpstreamTokens(t *testing.T) {
 		}
 		wg.Wait()
 		assert.Equal(t, 1, wins)
+	})
+
+	t.Run("per-provider delete removes the row and both index members", func(t *testing.T) {
+		ctx := t.Context()
+		s := newStorage(t)
+		require.NoError(t, s.StoreUpstreamTokens(ctx, "sess", "provider-a", tokens("r1", "user-1")))
+		require.NoError(t, s.StoreUpstreamTokens(ctx, "sess", "provider-b", tokens("r2", "user-1")))
+
+		require.NoError(t, s.DeleteUpstreamTokensForProvider(ctx, "sess", "provider-a"))
+
+		_, err := s.GetUpstreamTokens(ctx, "sess", "provider-a")
+		require.Error(t, err)
+		assert.False(t, userSetHas(ctx, t, s, "user-1", "sess"))
+		idxKey := redisSetKey(s.keyPrefix, KeyTypeUpstreamIdx, "sess")
+		onIdx, err := client.SIsMember(ctx, idxKey, redisUpstreamKey(s.keyPrefix, "sess", "provider-a")).Result()
+		require.NoError(t, err)
+		assert.False(t, onIdx)
+		sibling, err := s.GetUpstreamTokens(ctx, "sess", "provider-b")
+		require.NoError(t, err)
+		assert.Equal(t, "r2", sibling.RefreshToken)
+
+		// An absent row is not an error.
+		require.NoError(t, s.DeleteUpstreamTokensForProvider(ctx, "sess", "provider-a"))
+	})
+
+	t.Run("per-provider delete with a wrong-type user set changes nothing", func(t *testing.T) {
+		ctx := t.Context()
+		s := newStorage(t)
+		require.NoError(t, s.StoreUpstreamTokens(ctx, "sess", "provider-a", tokens("r1", "user-1")))
+		userSetKey := s.keyPrefix + KeyTypeUserUpstream + ":user-1"
+		require.NoError(t, client.Del(ctx, userSetKey).Err())
+		require.NoError(t, client.Set(ctx, userSetKey, "not-a-set", 0).Err())
+
+		err := s.DeleteUpstreamTokensForProvider(ctx, "sess", "provider-a")
+		require.ErrorContains(t, err, "WRONGTYPE")
+		got, err := s.GetUpstreamTokens(ctx, "sess", "provider-a")
+		require.NoError(t, err, "the row must survive a failed delete")
+		assert.Equal(t, "r1", got.RefreshToken)
+	})
+
+	t.Run("DCR cap registration runs on Dragonfly", func(t *testing.T) {
+		ctx := t.Context()
+		s := newStorage(t)
+		key := s.keyPrefix + "client:dcr-test"
+		require.NoError(t, s.registerCountedClient(ctx, key, "dcr-test", []byte(`{"id":"dcr-test"}`)))
+		require.ErrorIs(t, s.registerCountedClient(ctx, key, "dcr-test", []byte(`{"id":"dcr-test"}`)), ErrAlreadyExists)
+	})
+
+	// Every other script declares its keys. A semantic error from the dummy
+	// arguments is fine; Dragonfly's undeclared-key rejection is not.
+	t.Run("remaining auth server scripts declare their keys", func(t *testing.T) {
+		ctx := t.Context()
+		s := newStorage(t)
+		keys := make([]string, 6)
+		for i := range keys {
+			keys[i] = s.keyPrefix + "script-probe:" + string(rune('a'+i))
+		}
+		args := []any{"1", "1", "1", "1", "1", "1", "1", "1"}
+		scripts := map[string]*redis.Script{
+			"renewClientTTL":                 renewClientTTLScript,
+			"deleteProviderIdentityIfOwned":  deleteProviderIdentityIfOwnedScript,
+			"compareAndSwapProviderIdentity": compareAndSwapProviderIdentityScript,
+			"createProviderIdentity":         createProviderIdentityScript,
+			"updateLastUsed":                 updateLastUsedScript,
+			"createExchangeGrant":            createExchangeGrantScript,
+			"revokeExchangeGrant":            revokeExchangeGrantScript,
+		}
+		for name, script := range scripts {
+			err := script.Run(ctx, client, keys, args...).Err()
+			if err != nil {
+				assert.NotContains(t, strings.ToLower(err.Error()), "undeclared", name)
+			}
+		}
 	})
 }

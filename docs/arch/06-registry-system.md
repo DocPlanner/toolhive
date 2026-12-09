@@ -366,7 +366,7 @@ The API endpoint must implement:
 - `GET /v0.1/servers` - List all servers with pagination
 - `GET /v0.1/servers/:name/versions/latest` - Get the latest version of a specific server by reverse-DNS name
 - `GET /v0.1/servers?search=<query>` - Search servers
-- `GET /openapi.yaml` - OpenAPI specification (version 1.0.0)
+- `GET /openapi.yaml` - OpenAPI specification (version 1.0.0). ToolHive reads it to validate the endpoint and rejects a body over 1 MiB or with duplicate mapping keys
 
 **Response format:**
 
@@ -860,8 +860,8 @@ thv run weather-server --image-verification enabled
 ```
 
 **Implementation**:
-- `pkg/registry/types.go` - Provenance type definitions
-- `pkg/container/verifier/` - Sigstore/cosign verification using sigstore-go library
+- [`toolhive-core/registry/types`](https://github.com/stacklok/toolhive-core/tree/main/registry/types) - Provenance type definitions
+- [`toolhive-core/container/verifier`](https://github.com/stacklok/toolhive-core/tree/main/container/verifier) - Sigstore/cosign verification using sigstore-go library
 - `pkg/runner/retriever/retriever.go` - Image verification orchestration
 
 ### Supply Chain Security
@@ -919,7 +919,7 @@ ToolHive uses the `io.modelcontextprotocol.registry/publisher-provided` extensio
 For the complete schema definition, see:
 - **Schemas**: published in [`stacklok/toolhive-core`](https://github.com/stacklok/toolhive-core) under `registry/types/data/`
 - **Documentation**: `docs/registry/schema.md`
-- **Validation**: `pkg/registry/schema_validation.go`
+- **Validation**: [`toolhive-core/registry/types`](https://github.com/stacklok/toolhive-core/tree/main/registry/types)
 
 **Implementation**: `pkg/registry/`
 

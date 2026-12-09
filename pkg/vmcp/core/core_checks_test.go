@@ -5,7 +5,9 @@ package core
 
 import (
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -107,6 +109,36 @@ func TestCheckResourceRead_AllowDenyFailClosed_NoAggregation(t *testing.T) {
 		vmcp.ErrAuthorizationFailed)
 	assert.ErrorIs(t, c.CheckResourceRead(t.Context(), cedarIdentity(), "res://boom"),
 		vmcp.ErrAuthorizationFailed, "authorizer error must fail closed")
+}
+
+func TestCheckResourceRead_OversizedURIErrorDoesNotEchoURI(t *testing.T) {
+	t.Parallel()
+
+	uri := "res://" + strings.Repeat("x", vmcp.MaxResourceURILength)
+	authorizerErr := errors.New("authorizer exploded")
+	tests := []struct {
+		name   string
+		result mockResult
+	}{
+		{name: "denial"},
+		{name: "authorizer error", result: mockResult{err: authorizerErr}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, m := baseConfig(t)
+			c := checkCore(m, newCedarAdmission(&mockAuthorizer{
+				results: map[string]mockResult{uri: tc.result},
+			}))
+
+			err := c.CheckResourceRead(t.Context(), cedarIdentity(), uri)
+
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, vmcp.ErrAuthorizationFailed))
+			assert.Less(t, len(err.Error()), 256)
+			assert.NotContains(t, err.Error(), uri)
+		})
+	}
 }
 
 // TestCallTool_DenialPrecedesNotFound pins the ORDER of CallTool's two rejections.
@@ -284,4 +316,32 @@ func TestCheckPromptGet_AntiDrift(t *testing.T) {
 				"CheckPromptGet and GetPrompt must agree (check=%v get=%v)", checkErr, getErr)
 		})
 	}
+}
+
+// TestChecksRefuseAdmittedAfterExpiry checks that every admission decision
+// refuses an identity whose token was accepted after it expired, even where
+// the authorizer allows everything, so the pre-dispatch gates of both
+// revisions and dispatch refuse it. The same identity, unmarked, is allowed.
+func TestChecksRefuseAdmittedAfterExpiry(t *testing.T) {
+	t.Parallel()
+	_, m := baseConfig(t)
+	allowAll := &mockAuthorizer{results: map[string]mockResult{
+		"echo": {authorized: true}, "res://ok": {authorized: true}, "review": {authorized: true},
+	}}
+	c := checkCore(m, newCedarAdmission(allowAll))
+	expectAggregationAnyTimes(m, &aggregator.AggregatedCapabilities{
+		Tools: []vmcp.Tool{backendTool("echo")}, RoutingTable: &vmcp.RoutingTable{},
+	})
+
+	valid := cedarIdentity()
+	require.NoError(t, c.CheckToolCall(t.Context(), valid, "echo", nil))
+	require.NoError(t, c.CheckResourceRead(t.Context(), valid, "res://ok"))
+	require.NoError(t, c.CheckPromptGet(t.Context(), valid, "review"))
+
+	admitted := cedarIdentity()
+	admitted.AdmittedAfterExpiry = time.Now().Add(-time.Minute)
+	assert.ErrorIs(t, c.CheckToolCall(t.Context(), admitted, "echo", nil), vmcp.ErrAuthorizationFailed)
+	assert.ErrorIs(t, c.CheckResourceRead(t.Context(), admitted, "res://ok"), vmcp.ErrAuthorizationFailed)
+	assert.ErrorIs(t, c.CheckPromptGet(t.Context(), admitted, "review"), vmcp.ErrAuthorizationFailed)
+	assert.ErrorIs(t, c.authorizeResourceTemplateRead(t.Context(), admitted, "res://{x}"), vmcp.ErrAuthorizationFailed)
 }

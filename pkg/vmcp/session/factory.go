@@ -152,8 +152,10 @@ type defaultMultiSessionFactory struct {
 	connector              backendConnector
 	maxConcurrency         int
 	backendInitTimeout     time.Duration
+	backendInitTimeoutSet  bool
 	revisionLookup         func(workloadID string) (mcpparser.Revision, bool)
 	requestTimeoutResolver func(workloadID string) time.Duration
+	listChangedAllowed     func(workloadID string) bool
 	dialControlResolver    func(workloadID string) func(network, address string, c syscall.RawConn) error
 }
 
@@ -172,10 +174,16 @@ func WithMaxBackendInitConcurrency(n int) MultiSessionFactoryOption {
 
 // WithBackendInitTimeout sets the per-backend timeout during MakeSession.
 // Defaults to 30 s.
+//
+// An explicit value is authoritative: unlike the default, it is not extended by
+// a longer WithRequestTimeoutResolver result. Lower it when a backend can stall
+// the handshake rather than answering or failing promptly, so session init
+// fails fast instead of outliving the client's own connect timeout.
 func WithBackendInitTimeout(d time.Duration) MultiSessionFactoryOption {
 	return func(f *defaultMultiSessionFactory) {
 		if d > 0 {
 			f.backendInitTimeout = d
+			f.backendInitTimeoutSet = true
 		}
 	}
 }
@@ -186,9 +194,10 @@ func WithBackendInitTimeout(d time.Duration) MultiSessionFactoryOption {
 // result, preserves the historical 30-second default.
 //
 // The resolver may be called concurrently and must therefore be safe for
-// concurrent use. A workload timeout longer than WithBackendInitTimeout also
-// extends that workload's initialization deadline; the shorter configured
-// value never reduces an explicit initialization allowance.
+// concurrent use. A workload timeout longer than the DEFAULT initialization
+// timeout also extends that workload's initialization deadline; the shorter
+// configured value never reduces the default allowance. It does not extend an
+// explicit WithBackendInitTimeout, which is a deliberate cap.
 func WithRequestTimeoutResolver(resolver func(workloadID string) time.Duration) MultiSessionFactoryOption {
 	return func(f *defaultMultiSessionFactory) {
 		if resolver != nil {
@@ -197,12 +206,36 @@ func WithRequestTimeoutResolver(resolver func(workloadID string) time.Duration) 
 	}
 }
 
+// WithListChangedFilter decides, per backend, whether this factory subscribes
+// to that backend's list_changed notifications. Returning false drops the sink
+// for that backend only, which is what stops the connector opening a standalone
+// notification stream against it.
+//
+// The point is to make session init independent of a stream some backends never
+// service. The connector already treats a nil sink as "do not subscribe", but
+// the server supplies a sink for every session, so that path was unreachable in
+// production: a backend that accepts the subscribe and then never answers it
+// stalls the handshake for the whole init allowance, and clients with their own
+// connect timeout give up first. Excluding such a backend costs it live
+// list_changed propagation and nothing else; its tools are still aggregated and
+// callable, and they refresh on the next session.
+//
+// A nil filter, the default, subscribes to every backend exactly as before.
+// The filter may be called concurrently and must be safe for concurrent use.
+func WithListChangedFilter(allowed func(workloadID string) bool) MultiSessionFactoryOption {
+	return func(f *defaultMultiSessionFactory) {
+		if allowed != nil {
+			f.listChangedAllowed = allowed
+		}
+	}
+}
+
 // WithRevisionLookup supplies a function that reports a backend's cached MCP
 // revision (Legacy vs. Modern) by workload ID, so initOneBackend can skip
 // connecting to a backend known to speak the stateless Modern (2026-07-28)
-// revision. The connect attempt fails there anyway, and skipping it avoids
-// both the resulting WARN and the wasted work — see initOneBackend's doc
-// comment for the exact failure mechanism.
+// revision. The Modern request path does not use this persistent backend
+// session, so skipping it avoids unnecessary connection setup — see
+// initOneBackend's doc comment for the rationale.
 //
 // The lookup's second return distinguishes "known Modern" from "unprobed"
 // (including RevisionLegacy's zero value): only a confirmed Modern result
@@ -300,33 +333,16 @@ type initResult struct {
 // skipped. The second return is true when the skip is a deliberate Modern
 // (2026-07-28 revision) skip rather than a failure.
 //
-// Why the connect is worth skipping — the sequence fails, but NOT at a Legacy
-// handshake. Measured against a real stateless backend: go-sdk v1.7's Connect
-// is Modern-first, so server/discover SUCCEEDS and Modern is negotiated; no
-// raw Legacy initialize is ever sent. Connect then opens a
-// subscriptions/listen stream, because mcpcompat's Initialize unconditionally
-// installs the three list-changed notification handlers
-// (mcpcompat/client.installNotificationHandlers) and go-sdk opens that stream
-// whenever any of them is set. The stateless server rejects it with
-// "session not found", which fails Connect, tears the connection down, and in
-// turn fails the follow-up tools/list in initAndQueryCapabilities. The connector
-// therefore returns (nil, nil, err).
-//
-// That rejection is a go-sdk v1.7.0-pre.3 artifact, NOT a spec requirement: the
-// Modern revision has no sessions, so nothing in it says subscriptions/listen
-// needs one. Do not read this as "Modern requires a session" — it is the SDK's
-// stateless server refusing a subscribe it has no session to hang the stream on.
-//
-// So the wasted work is a whole sequence (discover, a failed subscribe, a
-// failed tools/list, teardown), not one round-trip, and it ends in a WARN that
-// looks exactly like a genuinely dead backend. Skipping is also correct on its
-// own terms: all three purposes of a persistent per-backend connection are
-// inapplicable to a Modern backend — list_changed propagation (Modern removed
-// server-initiated notifications; its push channel is subscriptions/listen,
-// which vMCP does not implement), backend-session-id resume hints (no
-// Mcp-Session-Id), and identity-binding metadata. The first of those is
-// precisely what makes the connect fail: vMCP asks for a notification stream
-// the backend cannot give it.
+// Why a known Modern backend is skipped. go-sdk can negotiate Modern
+// through server/discover, and its stateful-server rejection is no longer the
+// `session not found` behavior described by the earlier comment. The go-sdk client
+// can open subscriptions/listen when the backend advertises push capabilities;
+// that is a long-lived per-request stream, not a session the vMCP factory needs
+// to retain. This factory holds backend sessions for the Legacy session path
+// (including list_changed forwarding and resume hints), while Modern calls use
+// the request-scoped `modernCall` path and carry their protocol metadata on each
+// request. A confirmed Modern backend therefore has no useful persistent
+// BackendClient session to add to this MultiSession.
 //
 // Known caveat (#5992): the direction that matters here — a backend redeployed
 // stateless→stateful, so a cached Modern label is now wrong — self-corrects only
@@ -342,12 +358,11 @@ type initResult struct {
 //
 // Cold start: the revision cache is populated by the first backend call
 // through dispatch (probeRevision) or, when configured, the health monitor's
-// periodic check — neither is ordered before the first client session. So EVERY
-// session created before the first backend call still pays the failing sequence
-// above for each Modern backend, and its WARN is not suppressed, because the
-// cache is still cold when the post-error re-check below runs. N clients that
-// connect without calling anything each pay it; there is no per-process bound.
-// Sessions created after the cache is warm skip the connect entirely.
+// periodic check — neither is ordered before the first client session. Until
+// that cache is warm, each new session may ask the connector to create a
+// backend client before vMCP knows it is Modern; those sessions can therefore
+// incur unnecessary connection setup. Sessions created after the cache is warm
+// skip the Modern backend connection.
 func (f *defaultMultiSessionFactory) initOneBackend(
 	ctx context.Context,
 	b *vmcp.Backend,
@@ -365,14 +380,29 @@ func (f *defaultMultiSessionFactory) initOneBackend(
 		return nil, true
 	}
 
+	// A longer per-workload request timeout extends the DEFAULT init allowance
+	// so a slow backend still gets to finish. An explicit backend-init timeout
+	// is a deliberate cap and is never raised: the operator set it precisely
+	// because this backend can stall the handshake past the client's patience.
 	initTimeout := f.backendInitTimeout
-	if f.requestTimeoutResolver != nil {
+	if !f.backendInitTimeoutSet && f.requestTimeoutResolver != nil {
 		if requestTimeout := f.requestTimeoutResolver(target.WorkloadID); requestTimeout > initTimeout {
 			initTimeout = requestTimeout
 		}
 	}
 	bCtx, cancel := context.WithTimeout(ctx, initTimeout)
 	defer cancel()
+
+	// Dropping the sink here is what keeps a backend that never services the
+	// subscribe from stalling this handshake: the connector only opens the
+	// standalone notification stream when it has a sink to feed.
+	if sink != nil && !f.listChangedEnabled(target.WorkloadID) {
+		slog.Debug("Backend excluded from list_changed propagation; not subscribing",
+			"backendID", b.ID,
+			"backendName", b.Name,
+		)
+		sink = nil
+	}
 
 	conn, caps, err := f.connector(bCtx, target, identity, sessionHint, sink)
 	if err != nil {
@@ -410,6 +440,15 @@ func (f *defaultMultiSessionFactory) initOneBackend(
 		return nil, false
 	}
 	return &initResult{target: target, conn: conn, caps: caps}, false
+}
+
+// listChangedEnabled reports whether workloadID should be subscribed to. No
+// filter means subscribe, preserving the historical behaviour.
+func (f *defaultMultiSessionFactory) listChangedEnabled(workloadID string) bool {
+	if f.listChangedAllowed == nil {
+		return true
+	}
+	return f.listChangedAllowed(workloadID)
 }
 
 // isKnownModern reports whether workloadID's cached revision is confirmed
@@ -594,9 +633,8 @@ func (f *defaultMultiSessionFactory) makeBaseSession(
 	}
 }
 
-// makeSession is the shared implementation for MakeSession and MakeSessionWithID.
-// It builds the base session via makeBaseSession, then applies the session-binding
-// security wrapper using the caller's identity.
+// makeSession resolves the identity binding once, before initializing any
+// backends, then persists it and applies the session-binding security wrapper.
 func (f *defaultMultiSessionFactory) makeSession(
 	ctx context.Context,
 	sessID string,
@@ -604,12 +642,13 @@ func (f *defaultMultiSessionFactory) makeSession(
 	backends []*vmcp.Backend,
 	sink backend.ListChangedSink,
 ) (MultiSession, error) {
+	bindingID, err := security.ResolveBinding(identity)
+	if err != nil {
+		return nil, err
+	}
 	baseSession := f.makeBaseSession(ctx, sessID, identity, backends, nil, sink)
 
-	// Apply session binding: extracts the (iss, sub) identity tuple, stores it in
-	// session metadata under MetadataKeyIdentityBinding, and wraps the session with
-	// validation logic that checks every subsequent caller against that binding.
-	decorated, err := security.BindSession(baseSession, identity)
+	decorated, err := security.BindSession(baseSession, bindingID)
 	if err != nil {
 		_ = baseSession.Close()
 		return nil, err
@@ -672,7 +711,7 @@ func (f *defaultMultiSessionFactory) RestoreSession(
 	// complete identity on req.Context() from TokenValidator.Middleware. See #5336.
 	if !binding.IsUnauthenticated(storedBinding) {
 		if _, _, ok := binding.Parse(storedBinding); !ok {
-			return nil, fmt.Errorf("RestoreSession: stored identity binding is malformed: %q", storedBinding)
+			return nil, fmt.Errorf("RestoreSession: stored identity binding is malformed")
 		}
 	}
 

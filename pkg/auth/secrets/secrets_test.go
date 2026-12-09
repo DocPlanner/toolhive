@@ -6,6 +6,7 @@ package secrets
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -234,39 +235,72 @@ func TestStoreSecretInManagerWithProvider(t *testing.T) {
 	}
 }
 
-// TestProcessSecret tests the public ProcessSecret function for each token type
-// These tests verify that ProcessSecret works correctly without requiring secrets setup
+// TestProcessSecret verifies early returns that do not require secrets setup.
 func TestProcessSecret(t *testing.T) {
 	t.Parallel()
 
-	t.Run("OAuth client secret - empty returns early", func(t *testing.T) {
-		t.Parallel()
-		// This test verifies that when secretValue is empty, ProcessSecret
-		// returns early without attempting to access the secrets manager.
-		// If it tried to access the secrets manager, it would fail because
-		// no secrets provider is configured in the test environment.
-		result, err := ProcessSecret("test-workload", "", TokenTypeOAuthClientSecret)
-		assert.NoError(t, err, "Should not error when secret is empty")
-		assert.Equal(t, "", result, "Should return empty string when input is empty")
-	})
+	tests := []struct {
+		name        string
+		secretValue string
+		tokenType   TokenType
+		want        string
+		wantErr     string
+	}{
+		{
+			name:      "empty OAuth client secret",
+			tokenType: TokenTypeOAuthClientSecret,
+		},
+		{
+			name:      "empty bearer token",
+			tokenType: TokenTypeBearerToken,
+		},
+		{
+			name:        "existing OAuth client secret reference",
+			secretValue: "EXISTING_SECRET,target=oauth_secret",
+			tokenType:   TokenTypeOAuthClientSecret,
+			want:        "EXISTING_SECRET,target=oauth_secret",
+		},
+		{
+			name:        "existing bearer token reference",
+			secretValue: "EXISTING_TOKEN,target=bearer_token",
+			tokenType:   TokenTypeBearerToken,
+			want:        "EXISTING_TOKEN,target=bearer_token",
+		},
+		{
+			name:        "unknown token type rejects an existing reference",
+			secretValue: "EXISTING_TOKEN,target=bearer_token",
+			tokenType:   TokenType("unknown"),
+			wantErr:     "unknown token type",
+		},
+	}
 
-	t.Run("Bearer token - empty returns early", func(t *testing.T) {
-		t.Parallel()
-		// This test verifies that when secretValue is empty, ProcessSecret
-		// returns early without attempting to access the secrets manager.
-		result, err := ProcessSecret("test-workload", "", TokenTypeBearerToken)
-		assert.NoError(t, err, "Should not error when token is empty")
-		assert.Equal(t, "", result, "Should return empty string when input is empty")
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 
-	t.Run("unknown token type returns error", func(t *testing.T) {
-		t.Parallel()
-		result, err := ProcessSecret("test-workload", "some-secret", TokenType("unknown"))
-		assert.Error(t, err)
-		assert.Contains(t, err.Error(), "unknown token type")
-		assert.Equal(t, "", result)
-	})
+			result, err := ProcessSecret("test-workload", tt.secretValue, tt.tokenType)
+			if tt.wantErr != "" {
+				assert.ErrorContains(t, err, tt.wantErr)
+				assert.Empty(t, result)
+				return
+			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, result)
+		})
+	}
+}
 
+// processSecretForType resolves the token type configuration the same way
+// ProcessSecret does and then delegates to processSecretWithProvider, so the
+// tests can inject a mock secrets provider.
+func processSecretForType(
+	workloadName, secretValue string, secretManager secrets.Provider, tokenType TokenType,
+) (string, error) {
+	tokenConfig, ok := tokenTypeConfigs[tokenType]
+	if !ok {
+		return "", fmt.Errorf("unknown token type: %s", tokenType)
+	}
+	return processSecretWithProvider(workloadName, secretValue, secretManager, tokenConfig)
 }
 
 func TestProcessSecretWithProvider(t *testing.T) {
@@ -461,7 +495,7 @@ func TestProcessSecretWithProvider(t *testing.T) {
 			mockProvider := mocks.NewMockProvider(ctrl)
 			tc.mockSetup(mockProvider)
 
-			result, err := ProcessSecretWithProvider(tc.workloadName, tc.secretValue, mockProvider, tc.tokenType)
+			result, err := processSecretForType(tc.workloadName, tc.secretValue, mockProvider, tc.tokenType)
 
 			if tc.expectError {
 				assert.Error(t, err)

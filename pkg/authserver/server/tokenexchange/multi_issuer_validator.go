@@ -21,8 +21,9 @@ import (
 	celgo "cel.dev/cel-go/cel"
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
+	"github.com/jwx-go/jwkfetch/v4"
 	"github.com/lestrrat-go/httprc/v3"
-	"github.com/lestrrat-go/jwx/v3/jwk"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 
 	"github.com/stacklok/toolhive-core/cel"
 	"github.com/stacklok/toolhive/pkg/authserver/server"
@@ -37,10 +38,8 @@ const (
 	// maxResponseBodySize is the maximum size of HTTP response bodies read
 	// from external OIDC discovery documents AND JWKS fetches (1 MiB). This
 	// prevents resource exhaustion from unexpectedly large responses. The
-	// discovery read enforces it directly via io.LimitReader; the JWKS read
-	// goes through jwx instead, so it is enforced by wrapping every issuer's
-	// *http.Client transport with limitedBodyTransport — see where that
-	// client is built in NewMultiIssuerTokenValidator.
+	// discovery read enforces it directly via io.LimitReader; jwkfetch enforces
+	// it for every initial and background JWKS fetch.
 	maxResponseBodySize = 1 << 20
 
 	// maxJWKSKeys caps the number of keys accepted from an external JWKS to
@@ -48,7 +47,7 @@ const (
 	maxJWKSKeys = 100
 
 	// minKidRefreshInterval bounds how often refreshOnUnknownKid forces an
-	// issuer's jwk.Cache to fetch its JWKS ahead of jwx's own background
+	// issuer's jwkfetch.Cache to fetch its JWKS ahead of jwx's own background
 	// refresh schedule. verifySignature's kidMatched check runs before the
 	// subject token's signature is trusted, so without this floor a client
 	// presenting a syntactically valid JWT that merely names a made-up kid
@@ -63,8 +62,8 @@ const (
 	jwksFetchFailureBackoff = 30 * time.Second
 
 	// jwksRefreshInterval is the fixed interval at which each issuer's
-	// jwk.Cache re-fetches its JWKS in the background. It is passed to
-	// Register via jwk.WithConstantInterval, which makes the resource
+	// jwkfetch.Cache re-fetches its JWKS in the background. It is passed to
+	// Register via jwkfetch.WithConstantInterval, which makes the resource
 	// ignore the response's Cache-Control/Expires headers entirely rather
 	// than merely bounding them with WithMaxInterval — deliberately:
 	// absent this override, httprc derives the interval from those
@@ -130,11 +129,64 @@ type JWTBearerGrantPolicy struct {
 	// authorization server for this grant; it is NOT a resource/API
 	// identifier — a bare resource audience is deliberately not accepted
 	// here, that would let any RFC 8707 resource-scoped token satisfy the
-	// grant instead of only tokens minted for this AS. Defaults to
-	// [tokenEndpoint] when empty, preserving prior exact-match behavior.
+	// grant instead of only tokens minted for this AS. When empty, the plain
+	// JWT-bearer grant accepts the token endpoint, and the ID-JAG grant accepts
+	// the token endpoint and this server's issuer identifier, unless the issuer
+	// is also an allowed resource audience. A configured list replaces both
+	// defaults. The plain JWT-bearer grant accepts a multi-valued "aud" when
+	// one value matches; the ID-JAG grant refuses any "aud" array with more
+	// than one value.
 	AcceptedAudiences []string `json:"accepted_audiences,omitempty" yaml:"accepted_audiences,omitempty"`
 
+	// AcceptedAssertionTypes selects which assertion form(s) this issuer's
+	// jwt-bearer grant accepts. nil/empty accepts both jwt_bearer and id_jag
+	// (the behavior before this field existed). Set {id_jag} to restrict an IdP
+	// issuer to Cross-App-Access grants so its other signed JWTs cannot be
+	// redeemed on the credential-free plain path; set {jwt_bearer} to refuse
+	// ID-JAG. Listing id_jag explicitly requires this AS's issuer to be
+	// accepted: AcceptedAudiences, when set, must include it, and when empty
+	// the issuer must not also be an allowed audience. SubjectBindings are shared by both forms. See
+	// docs/arch/17-token-exchange-delegation.md.
+	AcceptedAssertionTypes []JWTBearerAssertionType `json:"accepted_assertion_types,omitempty" yaml:"accepted_assertion_types,omitempty" enums:"jwt_bearer,id_jag"` //nolint:lll // struct tag cannot be wrapped
+
+	// SubjectMode selects how an ID-JAG's subject becomes the issued token's
+	// sub. Empty or "namespaced" issues <iss>#<sub>. "resolve" maps the subject
+	// to a local user; it must have no subject_bindings and
+	// accepted_assertion_types of exactly [id_jag], and every redemption from
+	// such an issuer is refused in this build. Set only from Go (embedders),
+	// like RequiredSubjectClaims, so config files cannot set it.
+	SubjectMode SubjectMode `json:"-" yaml:"-"`
+	// ActorIssuers are the act.iss values accepted besides the ID-JAG's own
+	// iss, only with subject_mode resolve. Set only from Go (embedders), like
+	// RequiredSubjectClaims, so config files cannot set it.
+	ActorIssuers []string `json:"-" yaml:"-"`
+
 	maxAssertionAge time.Duration
+}
+
+// JWTBearerAssertionType identifies one assertion form the RFC 7523
+// jwt-bearer grant may accept for a trusted issuer. Values mirror
+// v1beta1.JWTBearerAssertionType.
+type JWTBearerAssertionType string
+
+const (
+	// JWTBearerAssertionTypeJWTBearer accepts plain RFC 7523 assertions
+	// (typ absent, empty, or "JWT") — e.g. service-account/machine credentials.
+	JWTBearerAssertionTypeJWTBearer JWTBearerAssertionType = "jwt_bearer"
+	// JWTBearerAssertionTypeIDJAG accepts Identity Assertion Authorization
+	// Grant assertions (typ: oauth-id-jag+jwt) — cross-app-access grants
+	// minted by this issuer acting as IdP for a different resource owner.
+	JWTBearerAssertionTypeIDJAG JWTBearerAssertionType = "id_jag"
+)
+
+// effectiveAssertionTypes returns policy's AcceptedAssertionTypes, defaulting
+// a nil/empty slice to both assertion types. policy must be non-nil; an issuer
+// without a JWT-bearer grant accepts no assertion type, so callers skip it.
+func effectiveAssertionTypes(policy *JWTBearerGrantPolicy) []JWTBearerAssertionType {
+	if len(policy.AcceptedAssertionTypes) == 0 {
+		return []JWTBearerAssertionType{JWTBearerAssertionTypeJWTBearer, JWTBearerAssertionTypeIDJAG}
+	}
+	return policy.AcceptedAssertionTypes
 }
 
 // TrustedIssuer configures an external OIDC issuer whose tokens are accepted
@@ -280,18 +332,17 @@ type externalIssuerConfig struct {
 	// way to know which issuer's fetch they are guarding.
 	httpClient *http.Client
 
-	// jwksCache is this issuer's own jwk.Cache, registered with httpClient
-	// above via jwk.WithHTTPClient (see registerOrRefresh). A cache per
-	// issuer, rather than one shared across every configured issuer, is what
-	// makes two issuers resolving to the same jwks_url (e.g. two Microsoft
-	// Entra v1 tenants, which share one tenant-independent JWKS endpoint) a
-	// non-event: httprc keys a cached resource by URL alone and only honors
-	// jwk.WithHTTPClient on a URL's first Register call, so a shared cache
-	// would have the second such issuer silently inherit the first one's
-	// *http.Client — defeating InsecureAllowHTTP/AllowPrivateIPs's per-issuer
-	// guarantee for it. Splitting the cache per issuer makes that collision
-	// unrepresentable instead of guarding against it.
-	jwksCache *jwk.Cache
+	// jwksCache is this issuer's own jwkfetch.Cache, constructed with
+	// httpClient above. A cache per issuer, rather than one shared across every
+	// configured issuer, is what makes two issuers resolving to the same
+	// jwks_url (e.g. two Microsoft Entra v1 tenants, which share one
+	// tenant-independent JWKS endpoint) a non-event: httprc keys a cached
+	// resource by URL alone, so a shared cache would make the second issuer
+	// silently inherit the first one's *http.Client — defeating
+	// InsecureAllowHTTP/AllowPrivateIPs's per-issuer guarantee for it. Splitting
+	// the cache per issuer makes that collision unrepresentable instead of
+	// guarding against it.
+	jwksCache *jwkfetch.Cache
 
 	mu sync.Mutex
 	// jwksURL is resolved from OIDC discovery, or copied from
@@ -324,48 +375,10 @@ type externalIssuerConfig struct {
 	// never be gated.
 	fetchFailedAt time.Time
 	fetchErr      error
-}
-
-// limitedBodyTransport wraps an http.RoundTripper to cap every response body
-// at max bytes, via http.MaxBytesReader rather than io.LimitReader: the
-// latter truncates silently, which would let a caller parse a cut-off JWKS
-// document as if it were complete, where the former surfaces a
-// *http.MaxBytesError instead. Its error text ("http: request body too
-// large") is written for the request-body case MaxBytesReader was designed
-// for, so it reads oddly for a capped response — an accepted rough edge
-// rather than justifying a custom ReadCloser.
-//
-// The nil first argument (http.ResponseWriter) is safe: MaxBytesReader only
-// reaches it through a type assertion (`l.w.(requestTooLarger)`) used to tell
-// a real server connection to close early, which — on a nil interface value
-// — safely evaluates to false rather than panicking (net/http/request.go).
-type limitedBodyTransport struct {
-	base http.RoundTripper
-	max  int64
-}
-
-// RoundTrip delegates to base and then caps the returned body. The cap
-// applies to every response, including a non-2xx one whose body the caller
-// doesn't intend to parse — draining it is only ever io.Discard-ed, not
-// unbounded, so this errs on the safe side rather than special-casing status
-// codes.
-func (t *limitedBodyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.base.RoundTrip(req)
-	if err != nil {
-		return nil, err
-	}
-	resp.Body = http.MaxBytesReader(nil, resp.Body, t.max)
-	return resp, nil
-}
-
-// CloseIdleConnections forwards to the wrapped transport, as every wrapping
-// RoundTripper must — see networking.IdleConnectionCloser. There is no pool to
-// drain today (this client is built WithDisableKeepAlives(true)); the forwarder
-// keeps that an optimization decision rather than a correctness dependency.
-func (t *limitedBodyTransport) CloseIdleConnections() {
-	if closer, ok := t.base.(networking.IdleConnectionCloser); ok {
-		closer.CloseIdleConnections()
-	}
+	// keysUnusableLoggedAt is guarded by mu and is read only once fetched is
+	// true. It limits the post-fetch "keys unusable" Error line (see
+	// logKeySetUnusable) to one per jwksFetchFailureBackoff.
+	keysUnusableLoggedAt time.Time
 }
 
 // newActorMatcherEngine creates a CEL engine for admin-authored actor matcher
@@ -504,7 +517,7 @@ func NewMultiIssuerTokenValidator(
 	}, nil
 }
 
-// Close shuts down every per-issuer jwk.Cache, stopping the background JWKS
+// Close shuts down every per-issuer jwkfetch.Cache, stopping the background JWKS
 // refresh worker pool (and its ~3 goroutines) each one runs. It cancels the
 // validator-scoped context those pools share — signalling them all to stop at
 // once — then waits, under a single shared httpTimeout budget, for each cache
@@ -545,6 +558,8 @@ func cloneJWTBearerGrantPolicy(policy *JWTBearerGrantPolicy) *JWTBearerGrantPoli
 	}
 	clone := *policy
 	clone.AcceptedAudiences = slices.Clone(policy.AcceptedAudiences)
+	clone.AcceptedAssertionTypes = slices.Clone(policy.AcceptedAssertionTypes)
+	clone.ActorIssuers = slices.Clone(policy.ActorIssuers)
 	clone.SubjectBindings = make([]JWTBearerSubjectBinding, len(policy.SubjectBindings))
 	for i, binding := range policy.SubjectBindings {
 		clone.SubjectBindings[i] = JWTBearerSubjectBinding{
@@ -560,8 +575,8 @@ func cloneJWTBearerGrantPolicy(policy *JWTBearerGrantPolicy) *JWTBearerGrantPoli
 
 // newExternalIssuerConfig builds the *externalIssuerConfig for a single
 // already-validated TrustedIssuer: a dedicated HTTP client (scoped to that
-// issuer's own InsecureAllowHTTP/AllowPrivateIPs), its body-size-capped
-// transport, and its own jwk.Cache rooted in ctx. Called once per issuer from
+// issuer's own InsecureAllowHTTP/AllowPrivateIPs) and its own body-size-capped
+// jwkfetch.Cache rooted in ctx. Called once per issuer from
 // NewMultiIssuerTokenValidator's constructor loop, after validateTrustedIssuer
 // and the startup warnings have already run for ti. ctx is the validator-scoped
 // context (see NewMultiIssuerTokenValidator); cancelling it, or the validator's
@@ -611,23 +626,13 @@ func newExternalIssuerConfig(ctx context.Context, ti TrustedIssuer) (*externalIs
 	// server (see SameHostRedirectPolicy's doc comment).
 	httpClient.CheckRedirect = networking.SameHostRedirectPolicy()
 
-	// Cap every response body this client reads at maxResponseBodySize —
-	// discovery already enforces this itself via io.LimitReader
-	// (discoverJWKSURL), but the JWKS fetch is handed to jwx's jwk.Cache
-	// below, which has no equivalent cap of its own (httprc.MaxBufferSize
-	// is ~1000 MiB, and its transformer does an unbounded io.ReadAll under
-	// that ceiling before parsing). Wrapped OUTSIDE httpClient.Transport
-	// (which Build() always sets — see networking's builder) so the
-	// private-IP dial guard and ValidatingTransport's scheme check still
-	// run first, on the inner, unwrapped transport.
-	httpClient.Transport = &limitedBodyTransport{
-		base: httpClient.Transport,
-		max:  maxResponseBodySize,
-	}
+	// jwkfetch applies this cap to every initial and background JWKS fetch.
+	// Unlike a transport-level truncation, it reads at most one byte beyond the
+	// limit and returns a specific body-too-large error before parsing.
 
-	// One jwk.Cache per issuer (see externalIssuerConfig.jwksCache's doc
+	// One jwkfetch.Cache per issuer (see externalIssuerConfig.jwksCache's doc
 	// comment for why), each running its own background worker pool
-	// (jwk.NewCache -> httprc.Client.Start). WithWorkers(1) caps that pool to
+	// (jwkfetch.NewCache -> httprc.Client.Start). WithWorkers(1) caps that pool to
 	// one worker per issuer instead of httprc's default five — budget roughly
 	// three goroutines per issuer including its controller loop and wait-group
 	// waiter.
@@ -638,7 +643,12 @@ func newExternalIssuerConfig(ctx context.Context, ti TrustedIssuer) (*externalIs
 	// pools ran for the life of the process, one leaked set per issuer on every
 	// server reconstruction; pkg/auth/token.go's TokenValidator still has that
 	// shape but roots its cache in a caller-supplied context.
-	jwksCache, err := jwk.NewCache(ctx, httprc.NewClient(httprc.WithWorkers(1)))
+	jwksCache, err := jwkfetch.NewCache(
+		ctx,
+		httprc.NewClient(httprc.WithWorkers(1)),
+		jwkfetch.WithHTTPClient(httpClient),
+		jwkfetch.WithMaxBodySize(maxResponseBodySize),
+	)
 	if err != nil {
 		return nil, fmt.Errorf("issuer_url %q: failed to create JWKS cache: %w", ti.IssuerURL, err)
 	}
@@ -716,15 +726,16 @@ func (v *MultiIssuerTokenValidator) Validate(ctx context.Context, rawToken strin
 // assertion's authorization policy is separate from delegation policy.
 //
 // The assertion audience must intersect the issuer's configured
-// JWTBearerGrant.AcceptedAudiences, or just tokenEndpoint when that is unset.
+// JWTBearerGrant.AcceptedAudiences, or the caller's defaultAudiences when that
+// is unset.
 // The caller is responsible for the phase-specific subject binding, maximum
 // age, replay, and issuance policy after this cryptographic verification
 // succeeds.
 func (v *MultiIssuerTokenValidator) ValidateJWTBearerAssertion(
-	ctx context.Context, rawToken, tokenEndpoint string,
+	ctx context.Context, rawToken string, defaultAudiences []string,
 ) (*ValidatedClaims, error) {
-	if tokenEndpoint == "" {
-		return nil, errors.New("token endpoint must not be empty")
+	if len(defaultAudiences) == 0 || slices.Contains(defaultAudiences, "") {
+		return nil, errDefaultAudiencesEmpty
 	}
 
 	issuer, err := peekIssuer(rawToken)
@@ -739,60 +750,83 @@ func (v *MultiIssuerTokenValidator) ValidateJWTBearerAssertion(
 		return nil, fmt.Errorf("assertion issuer is not enabled for the JWT-bearer grant: %q", issuer)
 	}
 
-	standardClaims, extraClaims, err := v.verifyExternalSignature(ctx, rawToken, issuerConfig)
+	_, verified, err := v.verifyExternalSignature(ctx, rawToken, issuerConfig)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := rejectIDTokenClaims(extraClaims); err != nil {
+	if err := rejectIDTokenClaims(verified.extra); err != nil {
 		return nil, err
 	}
 
-	acceptedAudiences := []string{tokenEndpoint}
+	acceptedAudiences := defaultAudiences
 	if issuerConfig.JWTBearerGrant != nil && len(issuerConfig.JWTBearerGrant.AcceptedAudiences) > 0 {
 		acceptedAudiences = issuerConfig.JWTBearerGrant.AcceptedAudiences
 	}
-	if err := validateJWTBearerAssertionClaims(standardClaims, issuerConfig.IssuerURL, acceptedAudiences); err != nil {
+	if err := validateJWTBearerAssertionClaims(verified.standard, issuerConfig.IssuerURL, acceptedAudiences); err != nil {
 		return nil, err
 	}
-	return buildValidatedClaims(standardClaims, extraClaims), nil
+	return buildValidatedClaims(verified), nil
 }
+
+// errDefaultAudiencesEmpty is the precondition failure of
+// ValidateJWTBearerAssertion when the caller passes no usable default
+// audiences. It is a server misconfiguration, not a defect of the assertion.
+var errDefaultAudiencesEmpty = errors.New("default audiences must not be empty")
+
+// errIssuerKeysUnavailable marks a verification failure that happened before a
+// usable key set existed for the issuer (fetch, cache lookup, conversion, empty
+// or oversized set), as opposed to a token that fails against keys in hand.
+var errIssuerKeysUnavailable = errors.New("issuer signing keys unavailable")
 
 // verifyExternalSignature parses and verifies a JWT using the configured
 // issuer's cached JWKS. Both RFC 8693 subject tokens and RFC 7523 assertions
 // use this path so unknown-kid refreshes and key-use/algorithm restrictions
-// cannot diverge between grant types.
+// cannot diverge between grant types. It also returns the parsed token so
+// callers can inspect the protected header without parsing it again.
 func (v *MultiIssuerTokenValidator) verifyExternalSignature(
 	ctx context.Context, rawToken string, issuerConfig *externalIssuerConfig,
-) (jwt.Claims, map[string]any, error) {
+) (*jwt.JSONWebToken, verifiedClaims, error) {
 	parsedToken, err := jwt.ParseSigned(rawToken, allowedSignatureAlgorithms)
 	if err != nil {
-		return jwt.Claims{}, nil, fmt.Errorf("subject token is not a valid JWT: %w", err)
+		return nil, verifiedClaims{}, fmt.Errorf("subject token is not a valid JWT: %w", err)
 	}
 
 	jwks, err := v.lookupJWKS(ctx, issuerConfig)
 	if err != nil {
-		return jwt.Claims{}, nil, fmt.Errorf("failed to fetch JWKS for issuer %s: %w", issuerConfig.IssuerURL, err)
+		if ctx.Err() != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			// The request ended; this says nothing about the issuer's keys.
+			// Checking ctx.Err() keeps the registration's own timeout, which
+			// is also a DeadlineExceeded, counted as an unreachable issuer.
+			return nil, verifiedClaims{}, fmt.Errorf("failed to fetch JWKS for issuer %s: %w",
+				issuerConfig.IssuerURL, err)
+		}
+		return nil, verifiedClaims{}, fmt.Errorf("%w: failed to fetch JWKS for issuer %s: %w",
+			errIssuerKeysUnavailable, issuerConfig.IssuerURL, err)
 	}
 
-	standardClaims, extraClaims, kidMatched, err := verifySignature(parsedToken, jwks)
+	verified, kidMatched, err := verifySignature(parsedToken, jwks)
 	if err != nil && !kidMatched {
 		// The token's kid isn't among the keys we have cached — possibly a
-		// legitimate rotation the issuer's cache hasn't caught up with yet
-		// (jwx's own background refresh floor is 15 minutes by default).
+		// legitimate rotation the issuer's five-minute refresh hasn't caught
+		// up with yet.
 		// Force an immediate re-fetch and retry once before giving up; a
 		// spoofed-kid attempt (kidMatched true) never reaches this branch,
 		// since a refresh can't change what signature the token was made
 		// with.
+		//
+		// Accepted trade-off: a rotated kid that arrives while the JWKS
+		// endpoint is down fails here as an ordinary verification error, not
+		// errIssuerKeysUnavailable, until the keys are reachable again.
 		v.refreshOnUnknownKid(ctx, issuerConfig)
 		if refreshedJWKS, lookupErr := v.lookupJWKS(ctx, issuerConfig); lookupErr == nil {
-			standardClaims, extraClaims, _, err = verifySignature(parsedToken, refreshedJWKS)
+			verified, _, err = verifySignature(parsedToken, refreshedJWKS)
 		}
 	}
 	if err != nil {
-		return jwt.Claims{}, nil, err
+		return nil, verifiedClaims{}, err
 	}
-	return standardClaims, extraClaims, nil
+	return parsedToken, verified, nil
 }
 
 // validateExternalToken verifies a JWT from a trusted external issuer by
@@ -802,8 +836,19 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 	rawToken string,
 	issuerConfig *externalIssuerConfig,
 ) (*ValidatedClaims, error) {
-	standardClaims, extraClaims, err := v.verifyExternalSignature(ctx, rawToken, issuerConfig)
+	parsedToken, verified, err := v.verifyExternalSignature(ctx, rawToken, issuerConfig)
 	if err != nil {
+		return nil, err
+	}
+	standardClaims, extraClaims := verified.standard, verified.extra
+
+	// The signature has verified, so the protected header is trustworthy.
+	// RFC 8725 Section 3.12: an ID-JAG must not be accepted as an RFC 8693
+	// subject token. A trusted issuer that signs ID-JAGs with its access token
+	// key would otherwise let one through here, past the client binding that
+	// ID-JAG redemption applies. The deny is here and not in
+	// verifyExternalSignature, which redemption shares.
+	if err := rejectIDJAGType(parsedToken); err != nil {
 		return nil, err
 	}
 
@@ -844,7 +889,7 @@ func (v *MultiIssuerTokenValidator) validateExternalToken(
 		return nil, err
 	}
 
-	claims := buildValidatedClaims(standardClaims, extraClaims)
+	claims := buildValidatedClaims(verified)
 
 	// Recorded for every external token, even a may_act-bearing one that
 	// leaves ExternalActor unset — without this, a may_act-authorized
@@ -905,7 +950,7 @@ func checkMayActAllowed(extraClaims map[string]any, selfIssuer string, issuerCon
 }
 
 // ensureRegistered resolves issuerConfig.jwksURL — via OIDC discovery on
-// first use — and registers it with issuerConfig's own jwk.Cache (see
+// first use — and registers it with issuerConfig's own jwkfetch.Cache (see
 // registerOrRefresh for the Register-vs-Refresh decision). Discovery
 // happens at most once per issuer for the life of the process; see
 // externalIssuerConfig's jwksURL doc comment.
@@ -921,10 +966,10 @@ func checkMayActAllowed(extraClaims map[string]any, selfIssuer string, issuerCon
 // directly rather than retried.
 //
 // Every background refresh, not just the first request-triggered one,
-// goes through the maxResponseBodySize-capped transport (see
-// limitedBodyTransport) despite having no request or client authentication
-// of its own — without that cap a compromised issuer could force an
-// oversized allocation on every autonomous refresh, indefinitely.
+// is capped by the cache's maxResponseBodySize limit despite having no
+// request or client authentication of its own — without that cap a
+// compromised issuer could force an oversized allocation on every autonomous
+// refresh, indefinitely.
 func (v *MultiIssuerTokenValidator) ensureRegistered(ctx context.Context, issuerConfig *externalIssuerConfig) error {
 	issuerConfig.mu.Lock()
 	defer issuerConfig.mu.Unlock()
@@ -937,6 +982,13 @@ func (v *MultiIssuerTokenValidator) ensureRegistered(ctx context.Context, issuer
 	}
 
 	if err := v.registerOrRefresh(ctx, issuerConfig); err != nil {
+		// This is the pre-fetch outage line; logKeySetUnusable logs the
+		// post-fetch one. Replayed errors inside the backoff window return
+		// above without reaching it, so an issuer logs at most one line per
+		// jwksFetchFailureBackoff from each. The per-request refusal is logged
+		// at Debug by the token endpoint.
+		slog.Error("issuer signing keys unavailable; assertions from this issuer are refused until the next fetch attempt",
+			"issuer", issuerConfig.IssuerURL, "error", err, "retry_after", jwksFetchFailureBackoff)
 		issuerConfig.fetchErr = err
 		issuerConfig.fetchFailedAt = time.Now()
 		return err
@@ -1020,22 +1072,26 @@ func (v *MultiIssuerTokenValidator) registerOrRefresh(ctx context.Context, issue
 	// registered branch above, not this one, is where Refresh is used.
 	fetchCtx, cancel := context.WithTimeout(detached, httpTimeout)
 	defer cancel()
-	if err := issuerConfig.jwksCache.Register(fetchCtx, issuerConfig.jwksURL,
-		jwk.WithHTTPClient(issuerConfig.httpClient), jwk.WithConstantInterval(jwksRefreshInterval)); err != nil {
+	if err := issuerConfig.jwksCache.Register(
+		fetchCtx,
+		issuerConfig.jwksURL,
+		jwkfetch.WithConstantInterval(jwksRefreshInterval),
+	); err != nil {
 		return fmt.Errorf("failed to register JWKS for issuer %s: %w", issuerConfig.IssuerURL, err)
 	}
 	return nil
 }
 
 // lookupJWKS returns issuerConfig's current JWKS, registering and fetching it
-// first if this is the first use (see ensureRegistered). jwk.Cache serves the
+// first if this is the first use (see ensureRegistered). jwkfetch.Cache serves the
 // last successfully fetched Set even while a later background refresh is
 // failing (httprc only stores a value after a successful fetch), so a
 // transient outage at an issuer that has already been reached once no longer
 // surfaces as a validation failure.
-// Each call converts the cached Set into a fresh *jose.JSONWebKeySet — the
-// two libraries' key representations aren't shared, so nothing here is
-// visible to, or mutable by, any other concurrent caller.
+// Each call converts the cached Set into a fresh *jose.JSONWebKeySet —
+// dropping UnsupportedKey placeholders first (see bridgeJWKSet) — the two
+// libraries' key representations aren't shared, so nothing here is visible
+// to, or mutable by, any other concurrent caller.
 func (v *MultiIssuerTokenValidator) lookupJWKS(
 	ctx context.Context,
 	issuerConfig *externalIssuerConfig,
@@ -1044,6 +1100,27 @@ func (v *MultiIssuerTokenValidator) lookupJWKS(
 		return nil, err
 	}
 
+	jwks, err := v.usableJWKS(ctx, issuerConfig)
+	if err != nil {
+		// A request that ended (client disconnect, deadline) is not an issuer
+		// fault, so only log while the request context is still live. mu is
+		// not held here: ensureRegistered has already released it.
+		if ctx.Err() == nil {
+			logKeySetUnusable(issuerConfig, err)
+		}
+		return nil, err
+	}
+	return jwks, nil
+}
+
+// usableJWKS reads issuerConfig's cached key set and converts it to a
+// jose.JSONWebKeySet, refusing a set that is empty after dropping unsupported
+// keys or that exceeds maxJWKSKeys. It runs only after ensureRegistered has
+// succeeded.
+func (*MultiIssuerTokenValidator) usableJWKS(
+	ctx context.Context,
+	issuerConfig *externalIssuerConfig,
+) (*jose.JSONWebKeySet, error) {
 	set, err := issuerConfig.jwksCache.Lookup(ctx, issuerConfig.jwksURL)
 	if err != nil {
 		return nil, fmt.Errorf("failed to lookup JWKS: %w", err)
@@ -1064,14 +1141,47 @@ func (v *MultiIssuerTokenValidator) lookupJWKS(
 	return jwks, nil
 }
 
+// logKeySetUnusable logs, at Error, that issuerConfig's fetched key set could
+// not be used, at most once per jwksFetchFailureBackoff per issuer. It takes
+// issuerConfig.mu, so the caller must not hold it.
+func logKeySetUnusable(issuerConfig *externalIssuerConfig, err error) {
+	issuerConfig.mu.Lock()
+	if time.Since(issuerConfig.keysUnusableLoggedAt) < jwksFetchFailureBackoff {
+		issuerConfig.mu.Unlock()
+		return
+	}
+	issuerConfig.keysUnusableLoggedAt = time.Now()
+	issuerConfig.mu.Unlock()
+
+	slog.Error("issuer signing keys unusable; assertions from this issuer are refused until its key set changes",
+		"issuer", issuerConfig.IssuerURL, "error", err)
+}
+
 // bridgeJWKSet converts a jwx jwk.Set into the go-jose jose.JSONWebKeySet
 // shape verifySignature works with, by round-tripping through the standard
 // JWKS JSON both types serialize to and from. This is the simplest correct
 // conversion between the two libraries' key representations — it doesn't
 // require hand-mapping every key type's fields (RSA, EC, OKP, ...) between
 // jwk.Key and jose.JSONWebKey.
+//
+// UnsupportedKey placeholders are dropped first. jwx v4 retains unparsable
+// JWKS entries (unknown kty, RSA below the 2048-bit floor, malformed
+// parameters) as placeholders whose original JSON round-trips losslessly.
+// Feeding those to go-jose either fails the whole set or rehydrates a key
+// jwx already refused; skipping them keeps the usable keys and applies the
+// same parse-time floor on this path as TokenValidator's jwk.Export.
 func bridgeJWKSet(set jwk.Set) (*jose.JSONWebKeySet, error) {
-	raw, err := json.Marshal(set)
+	usable := jwk.NewSet()
+	for _, key := range set.All() {
+		if jwk.IsUnsupportedKey(key) {
+			continue
+		}
+		if err := usable.AddKey(key); err != nil {
+			return nil, fmt.Errorf("failed to collect JWKS key: %w", err)
+		}
+	}
+
+	raw, err := json.Marshal(usable)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal JWKS: %w", err)
 	}
@@ -1082,7 +1192,7 @@ func bridgeJWKSet(set jwk.Set) (*jose.JSONWebKeySet, error) {
 	return &jwks, nil
 }
 
-// refreshOnUnknownKid forces issuerConfig's own jwk.Cache to re-fetch its
+// refreshOnUnknownKid forces issuerConfig's own jwkfetch.Cache to re-fetch its
 // JWKS immediately, ahead of jwx's own background refresh schedule, when a
 // subject token names a kid the last cached JWKS doesn't have — the
 // situation a legitimate key rotation produces. Gated by minKidRefreshInterval
@@ -1322,7 +1432,7 @@ func validateTrustedIssuer(
 	if err := validateDelegationPolicy(ti); err != nil {
 		return err
 	}
-	if err := validateJWTBearerGrantPolicy(ti, allowedAudiences); err != nil {
+	if err := validateJWTBearerGrantPolicy(ti, selfIssuer, allowedAudiences); err != nil {
 		return err
 	}
 	if ti.AllowMayAct && slices.Contains(ti.AllowedDelegateClients, anyDelegateClient) {
@@ -1347,7 +1457,7 @@ func validateDelegationPolicy(ti TrustedIssuer) error {
 	return validateAllowedDelegateClients(ti)
 }
 
-func validateJWTBearerGrantPolicy(ti TrustedIssuer, allowedAudiences []string) error {
+func validateJWTBearerGrantPolicy(ti TrustedIssuer, selfIssuer string, allowedAudiences []string) error {
 	if ti.JWTBearerGrant == nil {
 		return nil
 	}
@@ -1356,8 +1466,38 @@ func validateJWTBearerGrantPolicy(ti TrustedIssuer, allowedAudiences []string) e
 	if err != nil || age <= 0 {
 		return fmt.Errorf("issuer_url %q: jwt_bearer_grant.max_assertion_age must be a positive duration", ti.IssuerURL)
 	}
-	if err := validateJWTBearerSubjectBindings(ti, policy.SubjectBindings); err != nil {
+	if err := validateSubjectMode(ti); err != nil {
 		return err
+	}
+	if policy.SubjectMode != SubjectModeResolve {
+		if err := validateJWTBearerSubjectBindings(ti, policy.SubjectBindings); err != nil {
+			return err
+		}
+	}
+	for _, assertionType := range policy.AcceptedAssertionTypes {
+		if assertionType != JWTBearerAssertionTypeJWTBearer && assertionType != JWTBearerAssertionTypeIDJAG {
+			return fmt.Errorf(
+				"issuer_url %q: jwt_bearer_grant.accepted_assertion_types contains unsupported value %q",
+				ti.IssuerURL, assertionType)
+		}
+	}
+	// Only an explicit id_jag triggers this: the unset default must not break
+	// existing plain-only configs whose audiences name just the token endpoint.
+	// An empty accepted_audiences already accepts the issuer for ID-JAGs, unless
+	// the issuer is also an allowed audience (a resource), where that default is
+	// dropped and no accepted_audiences list can name it either.
+	if slices.Contains(policy.AcceptedAssertionTypes, JWTBearerAssertionTypeIDJAG) {
+		switch {
+		case len(policy.AcceptedAudiences) > 0 && !slices.Contains(policy.AcceptedAudiences, selfIssuer):
+			return fmt.Errorf(
+				"issuer_url %q: jwt_bearer_grant.accepted_audiences must include the authorization server issuer %q when id_jag is enabled",
+				ti.IssuerURL, selfIssuer)
+		case len(policy.AcceptedAudiences) == 0 && slices.Contains(allowedAudiences, selfIssuer):
+			return fmt.Errorf(
+				"issuer_url %q: id_jag is enabled but the authorization server issuer %q is also an allowed audience, "+
+					"so ID-JAGs naming it are refused; remove it from allowed_audiences or drop id_jag from accepted_assertion_types",
+				ti.IssuerURL, selfIssuer)
+		}
 	}
 	return validateJWTBearerAcceptedAudiences(ti, policy.AcceptedAudiences, allowedAudiences)
 }

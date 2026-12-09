@@ -7,6 +7,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -141,7 +142,8 @@ func (c Config) GoString() string {
 	return c.String()
 }
 
-// String returns a human-readable representation of the Config with sensitive header values redacted.
+// String returns a human-readable representation of the Config with sensitive header values
+// and environment variable entries redacted.
 func (c Config) String() string {
 	// Redact header values to prevent credential leakage
 	redactedHeaders := make(map[string]string, len(c.Headers))
@@ -152,12 +154,12 @@ func (c Config) String() string {
 	return fmt.Sprintf("Config{Endpoint: %q, ServiceName: %q, ServiceVersion: %q, TracingEnabled: %t, "+
 		"MetricsEnabled: %t, SamplingRate: %q, Headers: %v, Insecure: %t, "+
 		"EnablePrometheusMetricsPath: %t, PrometheusPort: %d, MetricsOnTransportPort: %t, "+
-		"EnvironmentVariables: %v, CustomAttributes: %v, "+
+		"EnvironmentVariables: [%d redacted], CustomAttributes: %v, "+
 		"UseLegacyAttributes: %t, CACertPath: %q}",
 		c.Endpoint, c.ServiceName, c.ServiceVersion, c.TracingEnabled,
 		c.MetricsEnabled, c.SamplingRate, redactedHeaders, c.Insecure,
 		c.EnablePrometheusMetricsPath, c.PrometheusPort, c.ServeMetricsOnTransportPort(),
-		c.EnvironmentVariables, c.CustomAttributes,
+		len(c.EnvironmentVariables), c.CustomAttributes,
 		c.UseLegacyAttributes, c.CACertPath)
 }
 
@@ -206,22 +208,6 @@ func (c *Config) SetSamplingRateFromFloat(rate float64) {
 // DefaultServiceNamePrefix is prepended to the workload name when deriving the
 // OTel service name automatically (e.g. "thv-fetch", "thv-github").
 const DefaultServiceNamePrefix = "thv-"
-
-// DefaultConfig returns a default telemetry configuration.
-func DefaultConfig() Config {
-	return Config{
-		ServiceName:                 "",     // empty — resolved at runtime from the workload name
-		ServiceVersion:              "",     // resolved at runtime in NewProvider()
-		TracingEnabled:              true,   // Enable tracing by default if endpoint is configured
-		MetricsEnabled:              true,   // Enable metrics by default if endpoint is configured
-		SamplingRate:                "0.05", // 5% sampling by default
-		Headers:                     make(map[string]string),
-		Insecure:                    false,
-		EnablePrometheusMetricsPath: false,      // No metrics endpoint by default
-		EnvironmentVariables:        []string{}, // No environment variables by default
-		UseLegacyAttributes:         true,       // Dual emission for backward compat
-	}
-}
 
 // MaybeMakeConfig creates a new telemetry configuration from the given values.
 // It may return nil if no telemetry is configured.
@@ -324,7 +310,7 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 		providers.WithMetricsEnabled(config.MetricsEnabled),
 		providers.WithSamplingRate(config.GetSamplingRateFloat()),
 		providers.WithEnablePrometheusMetricsPath(config.EnablePrometheusMetricsPath),
-		providers.WithCustomAttributes(config.CustomAttributes),
+		providers.WithCustomAttributes(mergeRegisteredResourceAttributes(config.CustomAttributes)),
 	}
 
 	// Merge globally registered processors (self-registered by integrations such
@@ -340,6 +326,21 @@ func NewProvider(ctx context.Context, config Config, extraProcessors ...sdktrace
 	}
 
 	return setGlobalProvidersAndReturn(telemetryProviders, config)
+}
+
+// mergeRegisteredResourceAttributes overlays the caller's custom attributes on
+// top of any registered via RegisterResourceAttributes, so an explicitly
+// configured attribute always wins over one a self-registered integration
+// supplied as a default. The caller's map is never mutated.
+func mergeRegisteredResourceAttributes(configured map[string]string) map[string]string {
+	registered := RegisteredResourceAttributes()
+	if len(registered) == 0 {
+		return configured
+	}
+	merged := make(map[string]string, len(registered)+len(configured))
+	maps.Copy(merged, registered)
+	maps.Copy(merged, configured)
+	return merged
 }
 
 // setGlobalProvidersAndReturn sets the global providers for OTEL and returns the providers

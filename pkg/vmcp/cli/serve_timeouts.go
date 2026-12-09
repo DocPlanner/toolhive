@@ -9,7 +9,15 @@ import (
 	"github.com/stacklok/toolhive/pkg/vmcp/config"
 )
 
+// backendInitTimeoutFromConfig returns the session-init cap. Upstream's
+// operational.timeouts.backendInit wins when set. Otherwise the fork falls
+// back to failureHandling.healthCheckTimeout, then timeouts.default, so hubs
+// that do not set backendInit keep their behaviour (PAIINFRA-257 moves them
+// to backendInit and then drops this fallback).
 func backendInitTimeoutFromConfig(cfg *config.Config) time.Duration {
+	if bi := backendInitTimeout(cfg); bi > 0 {
+		return bi
+	}
 	if cfg == nil || cfg.Operational == nil {
 		return 0
 	}

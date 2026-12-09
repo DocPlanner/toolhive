@@ -7,7 +7,6 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,9 +23,7 @@ import (
 
 // newBoundSessionManager returns a Manager whose factory builds one bound
 // (Phase 2) session and records when that session is closed.
-func newBoundSessionManager(
-	t *testing.T, idleTTL time.Duration,
-) (*Manager, transportsession.DataStorage, *atomic.Bool) {
+func newBoundSessionManager(t *testing.T) (*Manager, transportsession.DataStorage, *atomic.Bool) {
 	t.Helper()
 	ctrl := gomock.NewController(t)
 	closed := &atomic.Bool{}
@@ -47,7 +44,7 @@ func newBoundSessionManager(
 		}).Times(1)
 
 	storage := newTestSessionDataStorage(t)
-	sm, cleanup, err := New(storage, &FactoryConfig{Base: factory, IdleTTL: idleTTL}, newFakeRegistry())
+	sm, cleanup, err := New(storage, &FactoryConfig{Base: factory}, newFakeRegistry())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cleanup(context.Background()) })
 	return sm, storage, closed
@@ -56,7 +53,7 @@ func newBoundSessionManager(
 func TestTerminate_ClosesCachedSessionWhenStorageIsAlreadyGone(t *testing.T) {
 	t.Parallel()
 
-	sm, storage, closed := newBoundSessionManager(t, 0)
+	sm, storage, closed := newBoundSessionManager(t)
 	sessionID := sm.Generate()
 	_, err := sm.CreateSession(context.Background(), sessionID, nil)
 	require.NoError(t, err)
@@ -67,20 +64,4 @@ func TestTerminate_ClosesCachedSessionWhenStorageIsAlreadyGone(t *testing.T) {
 	_, err = sm.Terminate(sessionID)
 	require.NoError(t, err)
 	assert.True(t, closed.Load(), "the cached copy must be closed even when storage has no record")
-}
-
-func TestIdleSweep_ClosesIdleSessionWithoutTouchingStorage(t *testing.T) {
-	t.Parallel()
-
-	sm, storage, closed := newBoundSessionManager(t, 50*time.Millisecond)
-	sessionID := sm.Generate()
-	_, err := sm.CreateSession(context.Background(), sessionID, nil)
-	require.NoError(t, err)
-
-	require.Eventually(t, closed.Load, 5*time.Second, 10*time.Millisecond,
-		"the idle sweep must close the cached session")
-
-	// The sweep is node-local: the stored record stays for other replicas.
-	_, err = storage.Load(context.Background(), sessionID)
-	assert.NoError(t, err)
 }

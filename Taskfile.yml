@@ -85,13 +85,19 @@ tasks:
   helm-unittest:
     desc: Run helm-unittest suites against the Helm charts
     vars:
-      # Pinned version — bump deliberately alongside the matching pin in
-      # .github/workflows/helm-charts-test.yml.
-      HELM_UNITTEST_VERSION: v1.0.3
+      # Pinned version — bump deliberately. CI has no separate pin; the
+      # helm-charts-test workflow just runs this task.
+      HELM_UNITTEST_VERSION: v1.1.2
     cmds:
+      # Helm 4 verifies plugin signatures by default and a git checkout carries
+      # no provenance, so the install fails without --verify=false. Helm 3 has
+      # no --verify flag at all and rejects it as unknown, so probe for the flag
+      # instead of making Helm 4 a hard requirement for chart contributors.
       - >-
         helm plugin list | grep -q unittest ||
-        helm plugin install https://github.com/helm-unittest/helm-unittest --version {{.HELM_UNITTEST_VERSION}}
+        helm plugin install https://github.com/helm-unittest/helm-unittest
+        --version {{.HELM_UNITTEST_VERSION}}
+        $(helm plugin install --help | grep -qE '^\s+--verify\b' && echo --verify=false)
       - helm unittest deploy/charts/operator-crds
       - helm unittest deploy/charts/operator
 
@@ -237,6 +243,18 @@ tasks:
       THV_BINARY: "{{.ROOT_DIR}}\\bin\\thv.exe"
     cmds:
       - cmd: .\\test\\e2e\\run_tests.bat
+
+  test-e2e-podman-native:
+    desc: Run opt-in native rootless Podman isolation regressions (no cleanup sweep)
+    platforms: [linux]
+    vars:
+      PODMAN_NATIVE_RUNNER: '{{.PODMAN_NATIVE_RUNNER | default ""}}'
+    cmds:
+      - task: build
+      - go install github.com/onsi/ginkgo/v2/ginkgo
+      - >-
+        {{.PODMAN_NATIVE_RUNNER}} env THV_BINARY="{{.ROOT_DIR}}/bin/thv" TOOLHIVE_DEV=true
+        ginkgo --label-filter=podman-native --procs=1 --timeout=20m --fail-on-empty --vv ./test/e2e
 
   test-e2e:
     desc: Run end-to-end tests
