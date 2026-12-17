@@ -55,6 +55,7 @@ commit](#changes-that-live-only-in-a-merge-commit)), so replaying the commits al
 |---|---|---|---|
 | `TOOLHIVE_PROXY_SESSION_TTL` sets the proxy session TTL | No CRD field exists; we set 24 h (docplanner-helm `mcpservers.yaml`) to match vMCP sessions | `3a0b285c6`, `d104dfc9f` | Upstream adds a TTL field |
 | Proxy Redis session store built by `newTransportSessionStorage` (ACL username; since v0.71.0 also upstream's session TLS settings) | See `usernameRef` above | `8d09330f5`, merge v0.71.0 | With `usernameRef` |
+| Rate limiter Redis client (`ratelimit.NewRedisLimiter`, used by the proxy runner and the vMCP) authenticates with the ACL username from `THV_SESSION_REDIS_USERNAME` | See `usernameRef` above. Without it the limiter logs in as `default`, and on 2026-11-17 seven staging vMCP pods crash-looped with `WRONGPASS` when base chart 0.29.0 turned rate limiting on. For the ACL, see "Rate limiting on Dragonfly" in [Notes](#notes) | "Authenticate rate limiter as the Redis ACL user" (PAIINFRA-617) | With `usernameRef` |
 | Proxy tuning env from `spec.env` mirrored into the runner process; on Kubernetes the proxy keeps running after repeated backend health failures (`pkg/runner/proxy_env.go`; since v0.71.0 it returns upstream's `failureCounted` outcome) | The env reached only the backend container, so the proxy kept a 2 h TTL and backends idle for 2 h answered 404 | `48c702ff2`, merge v0.51.4, merge v0.71.0 | Upstream exposes these settings |
 | The Host header stays the configured target host when `backend_url` pins a pod IP, both in `RoundTrip`'s session routing (moved there from `Rewrite` in v0.51) and in the re-initialize replay; any other Host is rewritten to the URL host, as upstream does | Backends with strict host validation rejected the pod IP | `ce851b471`, v0.42.1 follow-up, merge v0.51.4 | Upstream keeps the target Host |
 | HTTP 400 "no valid session ID" or "expired session ID" counts as a lost session (re-initialize and replay on upstream's owner-bound recovery); only the first 4 KiB of the body are read | TypeScript SDK servers and mcp-for-argocd answer 400, not 404 | `8abac892e`, `16ffb4874`, merge v0.42.1, merge v0.51.4 | Upstream treats these as session loss |
@@ -95,6 +96,13 @@ rehydrates a session serves no resources or prompts for it (upstream gap; `TestC
 covers tools only). Accepted for PAIINFRA-209: in Datadog APM from 2026-09-16 to 2026-10-16 the hub
 backends got no `resources/read`, `resources/templates/list`, `prompts/list` or `prompts/get`; every
 `resources/list` was the hubs' own capability discovery.
+
+**Rate limiting on Dragonfly.** The limiter uses the sessions Redis user (`sessionStorage.usernameRef`).
+Its Lua script declares every key it uses (`KEYS[i]`), so Dragonfly runs it. go-redis sends `EVALSHA` and
+falls back to `EVAL`, and the script calls `TIME`, `HMGET`, `HSET` and `EXPIRE` on keys
+`thv:rl:{namespace:name}:*`. The sessions ACL user must allow these commands on `~thv:rl:*`, or each check
+fails with `NOPERM` and the limiter lets the request through (fail-open). The ACL lives in platform-apps
+(PAIINFRA-617).
 
 ## Changes that live only in a merge commit
 

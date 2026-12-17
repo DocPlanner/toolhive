@@ -31,6 +31,11 @@ const (
 	// redisPasswordEnvVar is the environment variable containing the Redis password.
 	// Shared with session storage — the operator injects it from the same Secret.
 	redisPasswordEnvVar = "THV_SESSION_REDIS_PASSWORD" //nolint:gosec // G101: env var name, not a credential
+
+	// redisUsernameEnvVar is the environment variable containing the Redis ACL
+	// username (fork). The operator injects it from sessionStorage.usernameRef,
+	// next to the password; unset means the "default" user.
+	redisUsernameEnvVar = "THV_SESSION_REDIS_USERNAME"
 )
 
 // MiddlewareParams holds the parameters for the rate limit middleware factory.
@@ -77,6 +82,7 @@ func NewRedisLimiter(params MiddlewareParams) (Limiter, io.Closer, error) {
 	client, err := redisconn.NewClient(pingCtx, &redisconn.Config{
 		Addr:     params.RedisAddr,
 		DB:       int(params.RedisDB),
+		Username: os.Getenv(redisUsernameEnvVar),
 		Password: os.Getenv(redisPasswordEnvVar),
 		TLS:      tlsCfg,
 	})
