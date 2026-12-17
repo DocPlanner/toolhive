@@ -160,7 +160,29 @@ jobs:
           # REMOVAL TRIGGER: `go 1.27` sorts above `1.26.0`, so moving the
           # go directive to 1.27 satisfies x/crypto v0.56.0 without a patch
           # version. Bump x/crypto and drop both entries then.
-          IGNORED_VULNS="GO-2026-5932 GO-2026-6354 GO-2026-6355"
+          #
+          # GO-2026-6810 (GHSA-mgcc-cww5-fp2q), GO-2026-6811
+          # (GHSA-4w3g-jfj2-cw2q), GO-2026-6812 (GHSA-vvm8-gf78-28g4) and
+          # GO-2026-6813 (GHSA-6mp9-8xrw-74r4) are in
+          # github.com/go-jose/go-jose/v3, which has no fixed release. It
+          # arrives through fosite v0.49.0 (pkg/authserver).
+          #
+          # Untrusted JWS input reaches go-jose v3 only through fosite's
+          # client assertion and request object parsing. Both entry points
+          # refuse input that fositejose.IsUnsafeJWS flags before fosite
+          # parses it: an embedded "jwk" header (the RSA key DoS in 6810) and
+          # JSON nesting deeper than encoding/json accepts (the stack
+          # exhaustion in 6812 and 6813). See
+          # pkg/authserver/internal/fositejose/fositejose.go. The other
+          # go-jose v3 calls (access token Generate) only encode claims the
+          # server builds itself. The CBC-HMAC decrypt defect (6811, and the
+          # second half of 6813) is not called: ToolHive never decrypts a
+          # JWE with go-jose v3.
+          #
+          # REMOVAL TRIGGER: upstream replaced fosite with Authelia in
+          # def048196 (stacklok/toolhive#7597), which drops go-jose v3. Drop
+          # these four entries when that commit is merged into dp-stable.
+          IGNORED_VULNS="GO-2026-5932 GO-2026-6354 GO-2026-6355 GO-2026-6810 GO-2026-6811 GO-2026-6812 GO-2026-6813"
 
           # Show the raw output for debugging
           # A scan that produced nothing is a failed scan, not a clean one.
